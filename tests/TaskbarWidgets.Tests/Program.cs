@@ -618,8 +618,8 @@ void TestTaskbarFoldersContract()
         Directory.GetCurrentDirectory(), "src", "settings", "src-tauri", "src",
         "main.rs");
     var settings = File.ReadAllText(settingsPath);
-    Assert(settings.Contains("enqueue_taskbar_folder_command", StringComparison.Ordinal) &&
-           settings.Contains("taskbarFoldersSetEnabled", StringComparison.Ordinal),
+    Assert(System.Text.RegularExpressions.Regex.IsMatch(settings,
+        "enqueue_loader_command\\(\\s*&dir,\\s*\"taskbarFoldersSetEnabled\""),
         "Settings cannot wake the event-driven taskbar folder pipeline");
     Assert(!native.Contains("WH_MOUSE_LL", StringComparison.Ordinal) &&
            native.Contains("WH_MOUSE, TaskbarFolderMouseHookProc", StringComparison.Ordinal) &&
