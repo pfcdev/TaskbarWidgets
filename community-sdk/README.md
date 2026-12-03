@@ -108,6 +108,12 @@ controls, add `data-taskbar-widget-surface="expanded"` or
 controls on pointer-down, so they keep working even if the widget's own script
 fails before attaching click listeners.
 
+Native widgets may set `renderer.activation` to `manual`. Their compact surface
+does not expand on click or hover. On right-click, the host turns button nodes
+in `expandedEntry` into a compact native Windows context menu and ignores
+non-button presentation nodes. This is useful for infrequent controls that
+should not distract from a continuously visible value.
+
 ## Compatibility and limits
 
 Existing v2/v3 packages, `_permissionsApproved` settings, declarative layouts,

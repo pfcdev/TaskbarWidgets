@@ -28,7 +28,9 @@ internal static class Program
         AppPaths.StateDirectory,
         "runtime-control.json");
     private static readonly SemaphoreSlim WidgetToggleGate = new(1, 1);
+    private static TelemetryReporter Telemetry => TelemetryReporter.Instance;
     private static int s_widgetsEnabled = 1;
+    private static int s_hookAttached;
     private static bool s_consoleEnabled;
 
     private static async Task<int> Main(string[] args)
@@ -58,7 +60,7 @@ internal static class Program
 
         if (args.Any(arg => string.Equals(arg, "--settings", StringComparison.OrdinalIgnoreCase)))
         {
-            LaunchSettings();
+            AccountManager.OpenSettingsApp();
             return 0;
         }
 
@@ -121,6 +123,11 @@ internal static class Program
             return 0;
         }
 
+        AppDomain.CurrentDomain.UnhandledException += (_, eventArgs) =>
+        {
+            if (eventArgs.ExceptionObject is Exception error) Telemetry.RecordError("loader", error);
+        };
+
         using var cancellation = new CancellationTokenSource();
         using var shutdownEvent = new EventWaitHandle(
             initialState: false,
@@ -151,7 +158,22 @@ internal static class Program
             }
         };
 
-        var hookPath = ExtractHookDll();
+        string? developmentHookPath;
+        try
+        {
+            developmentHookPath = GetDevelopmentHookPath(args);
+        }
+        catch (Exception ex)
+        {
+            Log($"Rejected --dev-hook request: {ex.Message}");
+            return 2;
+        }
+
+        var hookPath = ExtractHookDll(developmentHookPath);
+        if (developmentHookPath is not null)
+        {
+            Log($"Native development mode active: {developmentHookPath}");
+        }
         Log($"Runtime hook path: {hookPath}");
         ExtractSettingsApp();
         ExtractVoiceCaptureHelper();
@@ -163,6 +185,7 @@ internal static class Program
             WidgetsAreEnabled,
             Log);
         notificationIcon.Start();
+        if (TelemetryReporter.NeedsConsent) OpenSettingsFromNotificationArea();
         if (!WidgetsAreEnabled())
         {
             DetachFromAllExplorers();
@@ -187,6 +210,9 @@ internal static class Program
             "system-network", () => SystemMetricsWorker.RunAsync("system-network", cancellation.Token), cancellation.Token);
         var systemMemoryTask = RunProviderIsolatedAsync(
             "system-memory", () => SystemMetricsWorker.RunAsync("system-memory", cancellation.Token), cancellation.Token);
+        var diskUsageTask = RunProviderIsolatedAsync(
+            DiskUsageWorker.Id, () => DiskUsageWorker.RunAsync(cancellation.Token), cancellation.Token);
+        TaskbarFolderService.Initialize();
         var watchdogTask = Task.Run(
             () => RunExplorerWatchdogAsync(hookPath, cancellation.Token),
             cancellation.Token);
@@ -208,6 +234,8 @@ internal static class Program
         var webRenderHostTask = Task.Run(
             () => WebRenderHostSupervisor.RunAsync(cancellation.Token),
             cancellation.Token);
+        var telemetryTask = Task.Run(() => Telemetry.RunAsync(
+            () => WidgetsAreEnabled() && Volatile.Read(ref s_hookAttached) != 0, cancellation.Token), cancellation.Token);
         if (!args.Any(arg => string.Equals(arg, "--no-update-check", StringComparison.OrdinalIgnoreCase)))
         {
             _ = Task.Run(async () =>
@@ -231,11 +259,13 @@ internal static class Program
                 systemStorageTask,
                 systemNetworkTask,
                 systemMemoryTask,
+                diskUsageTask,
                 communityRegistryTask,
                 communityProvidersTask,
                 communityFullTrustTask,
                 communityUpdateTask,
                 webRenderHostTask,
+                telemetryTask,
                 watchdogTask,
                 accountCommandsTask);
         }
@@ -245,6 +275,7 @@ internal static class Program
         }
         catch (Exception ex)
         {
+            Telemetry.RecordError("loader", ex);
             Log($"Fatal loader error: {ex}");
             return 1;
         }
@@ -275,6 +306,7 @@ internal static class Program
             }
             catch (Exception ex)
             {
+                Telemetry.RecordError(widgetId, ex);
                 failureCount = Math.Min(failureCount + 1, 8);
                 var delay = TimeSpan.FromSeconds(Math.Min(300, 1 << failureCount));
                 Log($"Provider {widgetId} failed; retrying in {delay.TotalSeconds:0}s: {ex.Message}");
@@ -291,10 +323,12 @@ internal static class Program
         {
             if (!WidgetsAreEnabled())
             {
+                Volatile.Write(ref s_hookAttached, 0);
                 await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken);
                 continue;
             }
 
+            var attached = false;
             foreach (var process in GetCurrentSessionExplorers())
             {
                 using (process)
@@ -307,6 +341,7 @@ internal static class Program
                         }
                         else
                         {
+                            attached = true;
                             SignalHookLoad(process.Id);
                         }
                     }
@@ -317,6 +352,7 @@ internal static class Program
                 }
             }
 
+            Volatile.Write(ref s_hookAttached, attached ? 1 : 0);
             await Task.Delay(TimeSpan.FromSeconds(4), cancellationToken);
         }
     }
@@ -355,7 +391,7 @@ internal static class Program
     {
         try
         {
-            LaunchSettings();
+            AccountManager.OpenSettingsApp();
         }
         catch (Exception ex)
         {
@@ -457,25 +493,71 @@ internal static class Program
         }
     }
 
-    private static string ExtractHookDll()
+    private static string? GetDevelopmentHookPath(string[] args)
     {
-        var assembly = Assembly.GetExecutingAssembly();
-        var resourceName = assembly.GetManifestResourceNames()
-            .FirstOrDefault(name => name.EndsWith(
-                "TaskbarWidgets.Hook.dll",
-                StringComparison.OrdinalIgnoreCase));
-        if (resourceName is null)
+        var index = Array.FindIndex(args, arg =>
+            string.Equals(arg, "--dev-hook", StringComparison.OrdinalIgnoreCase));
+        if (index < 0)
         {
-            throw new InvalidOperationException(
-                "Embedded TaskbarWidgets.Hook.dll resource was not found");
+            return null;
+        }
+        if (index + 1 >= args.Length || string.IsNullOrWhiteSpace(args[index + 1]))
+        {
+            throw new ArgumentException("an absolute DLL path is required");
         }
 
-        using var stream = assembly.GetManifestResourceStream(resourceName) ??
-                           throw new InvalidOperationException(
-                               "Embedded hook DLL resource could not be opened");
-        using var memory = new MemoryStream();
-        stream.CopyTo(memory);
-        var bytes = memory.ToArray();
+        var candidate = args[index + 1];
+        if (!Path.IsPathFullyQualified(candidate))
+        {
+            throw new ArgumentException("the DLL path must be absolute");
+        }
+        var path = Path.GetFullPath(candidate);
+        if (!string.Equals(Path.GetFileName(path), "TaskbarWidgets.Hook.dll",
+                StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(Path.GetExtension(path), ".dll",
+                StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException("the file must be named TaskbarWidgets.Hook.dll");
+        }
+        if (!File.Exists(path))
+        {
+            throw new FileNotFoundException("the development hook DLL does not exist", path);
+        }
+        if (new FileInfo(path).Length is <= 0 or > 32 * 1024 * 1024)
+        {
+            throw new InvalidDataException("the development hook DLL size is invalid");
+        }
+        return path;
+    }
+
+    private static string ExtractHookDll(string? developmentHookPath = null)
+    {
+        byte[] bytes;
+        if (developmentHookPath is not null)
+        {
+            bytes = File.ReadAllBytes(developmentHookPath);
+        }
+        else
+        {
+            var assembly = Assembly.GetExecutingAssembly();
+            var resourceName = assembly.GetManifestResourceNames()
+                .FirstOrDefault(name => name.EndsWith(
+                    "TaskbarWidgets.Hook.dll",
+                    StringComparison.OrdinalIgnoreCase));
+            if (resourceName is null)
+            {
+                throw new InvalidOperationException(
+                    "Embedded TaskbarWidgets.Hook.dll resource was not found");
+            }
+
+            using var stream = assembly.GetManifestResourceStream(resourceName) ??
+                               throw new InvalidOperationException(
+                                   "Embedded hook DLL resource could not be opened");
+            using var memory = new MemoryStream();
+            stream.CopyTo(memory);
+            bytes = memory.ToArray();
+        }
+
         var hash = Convert.ToHexString(SHA256.HashData(bytes))[..16].ToLowerInvariant();
         var directory = Path.Combine(RuntimeRoot, hash);
         Directory.CreateDirectory(directory);
@@ -590,22 +672,6 @@ internal static class Program
         {
             Log($"Voice capture helper extraction skipped: {ex.Message}");
         }
-    }
-
-    private static void LaunchSettings()
-    {
-        var settingsPath = Path.Combine(AppPaths.InstallDirectory, "TaskbarWidgets.Settings.exe");
-        if (!File.Exists(settingsPath))
-        {
-            throw new FileNotFoundException("Taskbar Widgets Settings was not found.", settingsPath);
-        }
-
-        Process.Start(new ProcessStartInfo
-        {
-            FileName = settingsPath,
-            WorkingDirectory = AppPaths.InstallDirectory,
-            UseShellExecute = true
-        });
     }
 
     private static bool TryOpenWidgetInstaller(string sourceArgument)

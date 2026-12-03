@@ -12,6 +12,7 @@ internal static class WidgetCatalog
         "parking-lot",
         "steam-download",
         "system-cpu",
+        "system-disk-usage",
         "system-memory",
         "system-network",
         "system-storage",

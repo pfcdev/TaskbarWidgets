@@ -28,6 +28,21 @@ Use `-Configuration Debug` when needed. `Package -InstallDependencies` permits
 the packaging script to install NSIS if it is missing. Release builds should run
 from a clean checkout.
 
+## Fast native taskbar iteration
+
+After installing a loader build that supports `--dev-hook`, native taskbar and
+animation changes do not require a product publish or NSIS installer build:
+
+```powershell
+.\build\dev-native.ps1 -Configuration Release
+```
+
+The script incrementally builds only `TaskbarWidgets.Hook.dll`, cleanly detaches
+the running product, restarts Explorer to unload the previous DLL, and starts the
+installed loader with the new hook copied to a content-addressed runtime path.
+Use `-SkipBuild` to reload an already-built DLL. Package only after the behavior
+has been visually verified on the real taskbar.
+
 ## Outputs
 
 `artifacts/TaskbarWidgets` is the assembled application. Publishable artifacts

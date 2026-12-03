@@ -41,6 +41,15 @@ missing, malformed, oversized, or unsupported snapshots as unavailable and
 does not execute provider code. Unknown commands and unsupported schema
 versions are rejected by the loader.
 
+The Codex Status provider owns a dynamic pool of one persistent Codex
+`app-server` process per configured account. It uses the supported stdio JSONL
+transport, serializes requests across the whole pool, and reuses the same
+process for quota reads and quota-window auto-start turns. Account removal,
+provider shutdown, and loader shutdown close sessions in order; Windows Job
+Objects provide a final process-tree cleanup boundary. This avoids the former
+per-refresh process and TLS teardown cycle while preserving multi-account
+status and auto-start behavior.
+
 ## Installation and data
 
 The default install root is `%LOCALAPPDATA%\Programs\TaskbarWidgets`. Packaged

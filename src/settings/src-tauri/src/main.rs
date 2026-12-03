@@ -7,18 +7,22 @@ use std::{
     fs,
     io::Read,
     os::windows::ffi::OsStrExt,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
     sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tauri::Manager;
+mod telemetry;
 use windows_sys::Win32::{
-    Foundation::LocalFree,
+    Foundation::{LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Security::Cryptography::{
         CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     },
-    Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH},
+    Storage::FileSystem::{GetLogicalDrives, MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH},
+    System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
 };
 
 const CODEX_DESIGN: &str = "codex-status";
@@ -26,10 +30,25 @@ const WEATHER_DESIGN: &str = "weather-static";
 const DISCORD_DESIGN: &str = "discord-voice";
 const MEDIA_DESIGN: &str = "media-player";
 const STEAM_DESIGN: &str = "steam-download";
+const PARKING_LOT_DESIGN: &str = "parking-lot";
 const SYSTEM_CPU_DESIGN: &str = "system-cpu";
+const SYSTEM_DISK_USAGE_DESIGN: &str = "system-disk-usage";
 const SYSTEM_STORAGE_DESIGN: &str = "system-storage";
 const SYSTEM_NETWORK_DESIGN: &str = "system-network";
 const SYSTEM_MEMORY_DESIGN: &str = "system-memory";
+const BUILTIN_DESIGNS: [&str; 11] = [
+    CODEX_DESIGN,
+    WEATHER_DESIGN,
+    DISCORD_DESIGN,
+    PARKING_LOT_DESIGN,
+    MEDIA_DESIGN,
+    STEAM_DESIGN,
+    SYSTEM_CPU_DESIGN,
+    SYSTEM_DISK_USAGE_DESIGN,
+    SYSTEM_STORAGE_DESIGN,
+    SYSTEM_NETWORK_DESIGN,
+    SYSTEM_MEMORY_DESIGN,
+];
 const REMOTE_LIBRARY_BASE_URL: &str = "https://pfcsoft.com/twidget_library";
 const MAX_WIDGET_PACKAGE_BYTES: usize = 250 * 1024 * 1024;
 const MAX_WIDGET_PACKAGE_FILES: usize = 5000;
@@ -249,12 +268,14 @@ struct AppState {
     community_update_state: serde_json::Value,
     web_render_health: serde_json::Value,
     voice_helper_installed: bool,
+    taskbar_folders: serde_json::Value,
 }
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SystemSources {
     disks: Vec<SourceOption>,
+    drives: Vec<SourceOption>,
     interfaces: Vec<SourceOption>,
 }
 
@@ -333,11 +354,11 @@ struct RemoteAuthor {
     website: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct RemoteLibraryIndex {
-    schema_version: u32,
-    widgets: Vec<String>,
+struct RemoteLibrary {
+    download_allowed: bool,
+    widgets: Vec<RemoteWidgetInfo>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -392,17 +413,12 @@ fn default_settings() -> WidgetSettings {
         widgets: Some(default_widget_instances()),
         rotation_enabled: Some(false),
         rotation_interval_secs: Some(30),
-        rotation_designs: Some(vec![
-            CODEX_DESIGN.to_owned(),
-            WEATHER_DESIGN.to_owned(),
-            DISCORD_DESIGN.to_owned(),
-            MEDIA_DESIGN.to_owned(),
-            STEAM_DESIGN.to_owned(),
-            SYSTEM_CPU_DESIGN.to_owned(),
-            SYSTEM_STORAGE_DESIGN.to_owned(),
-            SYSTEM_NETWORK_DESIGN.to_owned(),
-            SYSTEM_MEMORY_DESIGN.to_owned(),
-        ]),
+        rotation_designs: Some(
+            BUILTIN_DESIGNS
+                .iter()
+                .map(|design| (*design).to_owned())
+                .collect(),
+        ),
         codex_api_endpoint: None,
         codex_project_filter: None,
         weather_city: Some("Istanbul".to_owned()),
@@ -430,29 +446,26 @@ fn default_settings() -> WidgetSettings {
 }
 
 fn default_widget_instances() -> Vec<WidgetInstanceSettings> {
-    [
-        CODEX_DESIGN,
-        WEATHER_DESIGN,
-        DISCORD_DESIGN,
-        MEDIA_DESIGN,
-        STEAM_DESIGN,
-        SYSTEM_CPU_DESIGN,
-        SYSTEM_STORAGE_DESIGN,
-        SYSTEM_NETWORK_DESIGN,
-        SYSTEM_MEMORY_DESIGN,
-    ]
-    .iter()
-    .enumerate()
-    .map(|(index, design)| WidgetInstanceSettings {
-        id: (*design).to_owned(),
-        design: (*design).to_owned(),
-        enabled: *design == CODEX_DESIGN,
-        move_x: 0,
-        position_pct: Some(100),
-        order: index as i32,
-        settings: system_meter_defaults(design).unwrap_or_default(),
-    })
-    .collect()
+    BUILTIN_DESIGNS
+        .iter()
+        .enumerate()
+        .map(|(index, design)| WidgetInstanceSettings {
+            id: (*design).to_owned(),
+            design: (*design).to_owned(),
+            enabled: *design == CODEX_DESIGN,
+            move_x: 0,
+            position_pct: Some(100),
+            order: index as i32,
+            settings: widget_defaults(design),
+        })
+        .collect()
+}
+
+fn widget_defaults(design: &str) -> serde_json::Map<String, serde_json::Value> {
+    if let Some(defaults) = system_meter_defaults(design) {
+        return defaults;
+    }
+    serde_json::Map::new()
 }
 
 fn system_meter_defaults(design: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
@@ -655,38 +668,34 @@ fn read_system_sources_from(app_dir: &Path) -> SystemSources {
         .unwrap_or_default();
     SystemSources {
         disks: storage.available_disks,
+        drives: {
+            let mask = unsafe { GetLogicalDrives() };
+            (b'A'..=b'Z')
+                .filter(|letter| mask & (1 << (*letter - b'A')) != 0)
+                .map(|letter| {
+                    let drive = format!("{}:", char::from(letter));
+                    SourceOption { id: drive.clone(), name: drive }
+                })
+                .collect()
+        },
         interfaces: network.available_interfaces,
     }
 }
 
 fn normalize_design(id: &str) -> &str {
-    match id {
-        WEATHER_DESIGN => WEATHER_DESIGN,
-        DISCORD_DESIGN => DISCORD_DESIGN,
-        MEDIA_DESIGN => MEDIA_DESIGN,
-        STEAM_DESIGN => STEAM_DESIGN,
-        SYSTEM_CPU_DESIGN => SYSTEM_CPU_DESIGN,
-        SYSTEM_STORAGE_DESIGN => SYSTEM_STORAGE_DESIGN,
-        SYSTEM_NETWORK_DESIGN => SYSTEM_NETWORK_DESIGN,
-        SYSTEM_MEMORY_DESIGN => SYSTEM_MEMORY_DESIGN,
-        _ if is_community_design(id) => id,
-        _ => CODEX_DESIGN,
+    if BUILTIN_DESIGNS.contains(&id) || is_community_design(id) {
+        id
+    } else {
+        CODEX_DESIGN
     }
 }
 
 fn normalize_rotation_designs(saved: Option<Vec<String>>) -> Vec<String> {
     let source = saved.unwrap_or_else(|| {
-        vec![
-            CODEX_DESIGN.to_owned(),
-            WEATHER_DESIGN.to_owned(),
-            DISCORD_DESIGN.to_owned(),
-            MEDIA_DESIGN.to_owned(),
-            STEAM_DESIGN.to_owned(),
-            SYSTEM_CPU_DESIGN.to_owned(),
-            SYSTEM_STORAGE_DESIGN.to_owned(),
-            SYSTEM_NETWORK_DESIGN.to_owned(),
-            SYSTEM_MEMORY_DESIGN.to_owned(),
-        ]
+        BUILTIN_DESIGNS
+            .iter()
+            .map(|design| (*design).to_owned())
+            .collect()
     });
 
     let mut designs = Vec::new();
@@ -721,17 +730,7 @@ fn normalize_widget_instances(
         defaults
     });
 
-    let known = [
-        CODEX_DESIGN,
-        WEATHER_DESIGN,
-        DISCORD_DESIGN,
-        MEDIA_DESIGN,
-        STEAM_DESIGN,
-        SYSTEM_CPU_DESIGN,
-        SYSTEM_STORAGE_DESIGN,
-        SYSTEM_NETWORK_DESIGN,
-        SYSTEM_MEMORY_DESIGN,
-    ];
+    let known = BUILTIN_DESIGNS;
 
     widgets.retain(|widget| widget.design != "btc-fees" && widget.id != "btc-fees");
     for widget in &mut widgets {
@@ -759,7 +758,7 @@ fn normalize_widget_instances(
                 move_x: 0,
                 position_pct: Some(100),
                 order: index as i32,
-                settings: system_meter_defaults(design).unwrap_or_default(),
+                settings: widget_defaults(design),
             });
         }
     }
@@ -1089,12 +1088,12 @@ fn transport_to_config(settings: &WidgetSettings) -> ConfigV2 {
                     );
                 }
                 WEATHER_DESIGN => {
-                    string_setting(&mut values, "city", settings.weather_city.as_ref());
-                    string_setting(
-                        &mut values,
-                        "temperatureUnit",
-                        settings.weather_temp_unit.as_ref(),
-                    );
+                    values.entry("city").or_insert_with(|| {
+                        serde_json::Value::String(settings.weather_city.as_deref().unwrap_or("Istanbul").to_owned())
+                    });
+                    values.entry("temperatureUnit").or_insert_with(|| {
+                        serde_json::Value::String(settings.weather_temp_unit.as_deref().unwrap_or("C").to_owned())
+                    });
                 }
                 DISCORD_DESIGN => {
                     values.remove("clientId");
@@ -1294,7 +1293,123 @@ fn load_state() -> Result<AppState, String> {
                 })
             }),
         voice_helper_installed: voice_helper_installed(),
+        taskbar_folders: read_taskbar_folders(&dir),
     })
+}
+
+fn taskbar_folders_path(dir: &Path) -> PathBuf {
+    dir.join("TaskbarFolders").join("folders.json")
+}
+
+fn empty_taskbar_folders() -> serde_json::Value {
+    serde_json::json!({
+        "schemaVersion": 1,
+        "enabled": false,
+        "revision": 0,
+        "folders": []
+    })
+}
+
+fn read_taskbar_folders(dir: &Path) -> serde_json::Value {
+    fs::read_to_string(taskbar_folders_path(dir))
+        .ok()
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+        .filter(|value| value.get("schemaVersion").and_then(|item| item.as_u64()) == Some(1))
+        .unwrap_or_else(empty_taskbar_folders)
+}
+
+fn write_taskbar_folders(dir: &Path, value: &serde_json::Value) -> Result<(), String> {
+    let path = taskbar_folders_path(dir);
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Taskbar folders directory is invalid.".to_owned())?;
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let temporary = parent.join("folders.settings.tmp");
+    let json = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
+    fs::write(&temporary, format!("{json}\n")).map_err(|error| error.to_string())?;
+    replace_file_atomic(&temporary, &path)
+}
+
+fn next_taskbar_folder_revision() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(1)
+}
+
+fn enqueue_loader_command(
+    dir: &Path,
+    action: &str,
+    arguments: Option<serde_json::Value>,
+) -> Result<(), String> {
+    let commands = dir.join("Commands");
+    fs::create_dir_all(&commands).map_err(|error| error.to_string())?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let nonce = format!("{}-{}", now.as_nanos(), std::process::id());
+    let mut command = serde_json::json!({
+        "schemaVersion": 1,
+        "commandId": format!("settings-{nonce}"),
+        "action": action,
+        "createdAtUnix": now.as_secs()
+    });
+    if let Some(arguments) = arguments {
+        command
+            .as_object_mut()
+            .expect("command envelope is always an object")
+            .insert("arguments".to_owned(), arguments);
+    }
+
+    let path = commands.join(format!("{nonce}.json"));
+    let temporary = commands.join(format!(".{nonce}.tmp"));
+    let json = serde_json::to_string(&command).map_err(|error| error.to_string())?;
+    fs::write(&temporary, format!("{json}\n")).map_err(|error| error.to_string())?;
+    replace_file_atomic(&temporary, &path)
+}
+
+#[tauri::command]
+fn set_taskbar_folders_enabled(enabled: bool) -> Result<AppState, String> {
+    let install = install_dir()?;
+    let dir = data_dir(&install);
+    let mut document = read_taskbar_folders(&dir);
+    let object = document
+        .as_object_mut()
+        .ok_or_else(|| "Taskbar folders configuration is invalid.".to_owned())?;
+    object.insert("schemaVersion".to_owned(), serde_json::json!(1));
+    object.insert("enabled".to_owned(), serde_json::json!(enabled));
+    object.insert(
+        "revision".to_owned(),
+        serde_json::json!(next_taskbar_folder_revision()),
+    );
+    object
+        .entry("folders".to_owned())
+        .or_insert_with(|| serde_json::json!([]));
+    write_taskbar_folders(&dir, &document)?;
+    enqueue_loader_command(
+        &dir,
+        "taskbarFoldersSetEnabled",
+        Some(serde_json::json!({ "enabled": enabled })),
+    )?;
+    load_state()
+}
+
+#[tauri::command]
+fn clear_taskbar_folders() -> Result<AppState, String> {
+    let install = install_dir()?;
+    let dir = data_dir(&install);
+    let mut document = read_taskbar_folders(&dir);
+    let object = document
+        .as_object_mut()
+        .ok_or_else(|| "Taskbar folders configuration is invalid.".to_owned())?;
+    object.insert("folders".to_owned(), serde_json::json!([]));
+    object.insert(
+        "revision".to_owned(),
+        serde_json::json!(next_taskbar_folder_revision()),
+    );
+    write_taskbar_folders(&dir, &document)?;
+    enqueue_loader_command(&dir, "taskbarFoldersClear", None)?;
+    load_state()
 }
 
 fn voice_helper_installed() -> bool {
@@ -1411,12 +1526,7 @@ fn consume_settings_open_request() -> Result<Option<String>, String> {
         });
     let _ = fs::remove_file(&path);
     let request = request?;
-    let known = [
-        SYSTEM_CPU_DESIGN,
-        SYSTEM_STORAGE_DESIGN,
-        SYSTEM_NETWORK_DESIGN,
-        SYSTEM_MEMORY_DESIGN,
-    ];
+    let known = BUILTIN_DESIGNS;
     let runtime_known = fs::read_to_string(
         data_dir(&install_dir()?)
             .join("Runtime")
@@ -2373,10 +2483,17 @@ fn install_community_widget(
 }
 
 fn remote_http_client() -> Result<reqwest::blocking::Client, String> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "x-taskbarwidgets-version",
+        reqwest::header::HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+    );
     reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(10))
-        .user_agent("TaskbarWidgets-CommunityLibrary/1")
+        .user_agent("TaskbarWidgets-CommunityLibrary/2")
+        .default_headers(headers)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())
 }
@@ -2424,6 +2541,7 @@ fn validate_remote_widget_info(
     if info.display_name.trim().is_empty()
         || info.description.trim().is_empty()
         || info.author.name.trim().is_empty()
+        || compare_widget_versions(&info.version, &info.version).is_none()
     {
         return Err(format!(
             "{expected_id}/info.json is missing display, description, or author data."
@@ -2433,7 +2551,7 @@ fn validate_remote_widget_info(
         .author
         .website
         .as_deref()
-        .is_some_and(|value| !value.starts_with("https://"))
+        .is_some_and(|value| !value.is_empty() && !value.starts_with("https://"))
     {
         return Err(format!(
             "{expected_id}/info.json author website must use HTTPS."
@@ -2469,71 +2587,54 @@ fn validate_remote_widget_info(
     Ok(info)
 }
 
-fn fetch_remote_widget_info_with(
-    client: &reqwest::blocking::Client,
-    widget_id: &str,
-) -> Result<RemoteWidgetInfo, String> {
-    if !is_community_design(widget_id) {
-        return Err("Invalid remote widget id.".to_owned());
-    }
-    let url = format!("{REMOTE_LIBRARY_BASE_URL}/{widget_id}/info.json");
+fn read_remote_library(client: &reqwest::blocking::Client) -> Result<RemoteLibrary, String> {
     let bytes = read_limited_response(
         client
-            .get(url)
-            .send()
-            .map_err(|e| format!("Library is unavailable: {e}"))?,
-        MAX_LIBRARY_RESPONSE_BYTES,
-    )?;
-    let info = serde_json::from_slice::<RemoteWidgetInfo>(&bytes)
-        .map_err(|e| format!("{widget_id}/info.json is invalid: {e}"))?;
-    validate_remote_widget_info(info, widget_id)
-}
-
-#[tauri::command]
-fn fetch_remote_library() -> Result<Vec<RemoteWidgetInfo>, String> {
-    let client = remote_http_client()?;
-    let index_url = format!("{REMOTE_LIBRARY_BASE_URL}/index.json");
-    let bytes = read_limited_response(
-        client
-            .get(index_url)
+            .get(format!("{REMOTE_LIBRARY_BASE_URL}/api.php?action=library"))
             .send()
             .map_err(|e| format!("Community library is not ready or unavailable: {e}"))?,
         MAX_LIBRARY_RESPONSE_BYTES,
     )?;
-    let index = serde_json::from_slice::<RemoteLibraryIndex>(&bytes)
-        .map_err(|e| format!("Community library index.json is invalid: {e}"))?;
-    if index.schema_version != 1 || index.widgets.len() > 200 {
-        return Err(
-            "Community library index.json has an unsupported schema or too many entries."
-                .to_owned(),
-        );
+    let mut library = serde_json::from_slice::<RemoteLibrary>(&bytes)
+        .map_err(|e| format!("Community library response is invalid: {e}"))?;
+    if library.widgets.len() > 200 {
+        return Err("The community library has too many entries.".to_owned());
     }
     let mut unique = HashSet::new();
-    let mut widgets = Vec::new();
-    for id in index.widgets {
-        if !unique.insert(id.clone()) {
-            continue;
-        }
-        widgets.push(fetch_remote_widget_info_with(&client, &id)?);
-    }
-    Ok(widgets)
+    library.widgets = library.widgets.into_iter().filter_map(|info| {
+        let id = info.id.clone();
+        unique.insert(id.clone()).then(|| validate_remote_widget_info(info, &id).ok()).flatten()
+    }).collect();
+    Ok(library)
 }
 
 #[tauri::command]
-fn download_remote_widget(widget_id: String) -> Result<RemoteWidgetDownload, String> {
+async fn fetch_remote_library() -> Result<RemoteLibrary, String> {
+    tauri::async_runtime::spawn_blocking(|| read_remote_library(&remote_http_client()?))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn download_remote_widget(widget_id: String) -> Result<RemoteWidgetDownload, String> {
+    tauri::async_runtime::spawn_blocking(move || download_widget(&widget_id))
+        .await.map_err(|e| e.to_string())?
+}
+
+fn download_widget(widget_id: &str) -> Result<RemoteWidgetDownload, String> {
     let client = remote_http_client()?;
-    let info = fetch_remote_widget_info_with(&client, &widget_id)?;
-    let package_url = format!(
-        "{REMOTE_LIBRARY_BASE_URL}/{}/{}",
-        info.id, info.package_file
-    );
-    let bytes = read_limited_response(
-        client
-            .get(package_url)
-            .send()
-            .map_err(|e| format!("Widget download failed: {e}"))?,
-        MAX_WIDGET_PACKAGE_BYTES,
-    )?;
+    let library = read_remote_library(&client)?;
+    if !library.download_allowed {
+        return Err("unsupported_app_version".to_owned());
+    }
+    let info = library.widgets.into_iter().find(|item| item.id == widget_id)
+        .ok_or_else(|| "The widget is no longer in the remote library.".to_owned())?;
+    let response = client.get(format!("{REMOTE_LIBRARY_BASE_URL}/download.php"))
+        .query(&[("widget_id", &info.id), ("file", &info.package_file)])
+        .send().map_err(|e| format!("Widget download failed: {e}"))?;
+    if response.status() == reqwest::StatusCode::FORBIDDEN {
+        return Err("unsupported_app_version".to_owned());
+    }
+    let bytes = read_limited_response(response, MAX_WIDGET_PACKAGE_BYTES)?;
     let actual_hash = format!("{:x}", Sha256::digest(&bytes));
     if !actual_hash.eq_ignore_ascii_case(&info.sha256) {
         return Err("Downloaded widget SHA-256 does not match info.json.".to_owned());
@@ -2805,6 +2906,51 @@ mod tests {
     }
 
     #[test]
+    fn weather_cities_keep_independent_settings() {
+        let mut settings = default_settings();
+        let widgets = settings.widgets.as_mut().unwrap();
+        let first = widgets.iter_mut().find(|widget| widget.design == WEATHER_DESIGN).unwrap();
+        first.settings = serde_json::json!({"city": "Berlin", "temperatureUnit": "F", "clockDisplay": "hidden"})
+            .as_object().unwrap().clone();
+        let mut second = first.clone();
+        second.id = "weather-static-paris".to_owned();
+        second.settings = serde_json::json!({"city": "Paris", "temperatureUnit": "C", "clockDisplay": "12h"})
+            .as_object().unwrap().clone();
+        widgets.push(second);
+
+        let restored = config_to_transport(transport_to_config(&settings));
+        let instances = restored.widgets.unwrap();
+        let first = instances.iter().find(|widget| widget.id == WEATHER_DESIGN).unwrap();
+        let second = instances.iter().find(|widget| widget.id == "weather-static-paris").unwrap();
+        assert_eq!(first.settings["city"], "Berlin");
+        assert_eq!(first.settings["temperatureUnit"], "F");
+        assert_eq!(first.settings["clockDisplay"], "hidden");
+        assert_eq!(second.settings["city"], "Paris");
+        assert_eq!(second.settings["temperatureUnit"], "C");
+        assert_eq!(second.settings["clockDisplay"], "12h");
+    }
+
+    #[test]
+    fn deflated_widget_packages_extract_to_staging() {
+        use std::io::Write;
+
+        let root = unique_staging_directory("archive-test");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("example.twidget");
+        let mut archive = zip::ZipWriter::new(fs::File::create(&source).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        archive.start_file("widget.json", options).unwrap();
+        archive.write_all(b"{\"displayName\":\"Example\"}").unwrap();
+        archive.finish().unwrap();
+
+        let staging = root.join("staging");
+        extract_widget_source(&source, &staging).unwrap();
+        assert_eq!(fs::read(staging.join("widget.json")).unwrap(), b"{\"displayName\":\"Example\"}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn community_secret_uses_dpapi() {
         let encrypted = protect_secret("local-test-secret");
         assert!(encrypted.starts_with("dpapi:"));
@@ -2989,12 +3135,63 @@ mod tests {
     }
 }
 
+struct SettingsStartupLock(OwnedHandle);
+
+impl SettingsStartupLock {
+    fn acquire() -> std::io::Result<Self> {
+        let name: Vec<u16> = "Local\\TaskbarWidgets.Settings.Startup\0".encode_utf16().collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mutex = unsafe { OwnedHandle::from_raw_handle(handle) };
+        match unsafe { WaitForSingleObject(mutex.as_raw_handle(), 15_000) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(mutex)),
+            WAIT_TIMEOUT => Err(std::io::ErrorKind::TimedOut.into()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    }
+}
+
+impl Drop for SettingsStartupLock {
+    fn drop(&mut self) {
+        unsafe { ReleaseMutex(self.0.as_raw_handle()) };
+    }
+}
+
 fn main() {
+    let default_panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |details| {
+        let _ = telemetry::record_settings_error("NativePanic");
+        default_panic_hook(details);
+    }));
+    // Serialize startup until the plugin can forward requests and the window can receive them.
+    let startup_lock = match SettingsStartupLock::acquire() {
+        Ok(lock) => lock,
+        Err(error) => {
+            eprintln!("Could not initialize the Settings window: {error}");
+            return;
+        }
+    };
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
+        .setup(move |_| {
+            drop(startup_lock);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             load_state,
+            telemetry::read_telemetry_consent,
+            telemetry::save_telemetry_consent,
+            telemetry::report_settings_error,
             consume_settings_open_request,
             consume_widget_install_request,
             save_settings,
@@ -3010,6 +3207,8 @@ fn main() {
             control_runtime,
             install_voice_helper,
             uninstall_voice_helper,
+            set_taskbar_folders_enabled,
+            clear_taskbar_folders,
             launch_downloaded_installer
         ])
         .run(tauri::generate_context!())

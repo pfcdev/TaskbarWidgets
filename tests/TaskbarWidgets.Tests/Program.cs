@@ -2,22 +2,39 @@ global using System.IO;
 global using System.Net.Http;
 
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Diagnostics;
 using TaskbarWidgets.Loader;
 using TaskbarWidgets.Loader.Core;
+
+if (args.Contains("--fake-codex-app-server", StringComparer.OrdinalIgnoreCase))
+{
+    return await RunFakeCodexAppServerAsync();
+}
 
 var failures = new List<string>();
 Run("legacy config migration", TestLegacyMigration);
 Run("unknown widget preservation", TestUnknownWidgetPreservation);
 Run("atomic snapshot write", TestAtomicWrite);
 Run("command allowlist", TestCommandValidation);
+Run("Codex app-server process ownership", TestCodexAppServerProcessOwnership);
+Run("Codex CLI and IDE session states", TestCodexSessionStates);
+Run("Codex quota-window auto-start policy", TestCodexRateLimitAutoStartPolicy);
+Run("owned process tree cleanup", TestOwnedProcessTreeCleanup);
+Run("App Group parser", TestAppGroupParser);
+Run("App Group launch command contract", TestAppGroupLaunchCommandContract);
+Run("App Group unknown item rejection", TestAppGroupUnknownItemRejection);
+Run("Taskbar Folders command and native-slot contract", TestTaskbarFoldersContract);
 Run("native media controls", TestMediaControlContract);
 Run("widget position command", TestWidgetPositionCommand);
 Run("updater asset selection", TestUpdaterAssetSelection);
 Run("system metric math", TestSystemMetricMath);
 Run("worldwide weather location query", TestWeatherLocationQuery);
 Run("English weather day labels", TestWeatherDayLabels);
+Run("weather instance configuration and state paths", TestWeatherInstances);
+Run("disk capacity on the Windows drive", TestDiskUsage);
 Run("system meter settings reset", TestSystemMeterSettingsReset);
 Run("system PDH sampler", TestSystemPdhSampler);
 Run("community widget validation", TestCommunityWidgetValidation);
@@ -67,6 +84,335 @@ void TestNotificationIconEntryPoint()
     Assert(import.ExactSpelling, "Shell_NotifyIcon import must use exact spelling");
 }
 
+void TestCodexAppServerProcessOwnership()
+{
+    TestPersistentCodexAppServerPoolAsync().GetAwaiter().GetResult();
+}
+
+async Task TestPersistentCodexAppServerPoolAsync()
+{
+    const int accountCount = 10;
+    var directory = Path.Combine(Path.GetTempPath(), $"taskbar-widgets-codex-pool-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(directory);
+    var accounts = Enumerable.Range(0, accountCount)
+        .Select(index => new CodexAppServerAccount(
+            $"account-{index}",
+            Path.Combine(directory, $"account-{index}")))
+        .ToArray();
+    var pool = new CodexAppServerPool(
+        () => new CodexProcessCommand(
+            "dotnet",
+            [
+                Path.Combine(AppContext.BaseDirectory, "TaskbarWidgets.Tests.dll"),
+                "--fake-codex-app-server"
+            ]));
+    var processIds = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+    try
+    {
+        await pool.ReconcileAsync(accounts, CancellationToken.None);
+        Assert(pool.SessionCount == accountCount, "Codex pool imposed an unexpected account limit");
+
+        foreach (var account in accounts)
+        {
+            var limits = await pool.ReadRateLimitsAsync(account, CancellationToken.None);
+            Assert(limits["rateLimits"]?["primary"]?["usedPercent"]?.GetValue<double>() == 12,
+                $"Codex rate limits were not returned for {account.Id}");
+            processIds[account.Id] = pool.GetProcessId(account.Id) ?? 0;
+        }
+
+        Assert(processIds.Values.All(pid => pid > 0), "Codex pool did not start every account session");
+        Assert(pool.StartedProcessCount == accountCount,
+            "Codex pool process count does not match the dynamic account count");
+        Assert(processIds.Values.Distinct().Count() == accountCount,
+            "Codex pool did not isolate account processes");
+
+        for (var refresh = 0; refresh < 3; refresh++)
+        {
+            foreach (var account in accounts)
+            {
+                _ = await pool.ReadRateLimitsAsync(account, CancellationToken.None);
+                Assert(pool.GetProcessId(account.Id) == processIds[account.Id],
+                    $"Codex session for {account.Id} was restarted during polling");
+            }
+        }
+
+        await Task.WhenAll(accounts.Select(account =>
+            pool.ReadRateLimitsAsync(account, CancellationToken.None)));
+        Assert(accounts.All(account =>
+                pool.GetProcessId(account.Id) == processIds[account.Id]),
+            "concurrent callers replaced persistent Codex account processes");
+
+        var autoStartOutput = await pool.RunAutoStartMessageAsync(
+            accounts[0],
+            directory,
+            CancellationToken.None);
+        Assert(string.Equals(autoStartOutput, "OK", StringComparison.Ordinal),
+            "Codex auto-start did not use the persistent app-server turn");
+        Assert(pool.GetProcessId(accounts[0].Id) == processIds[accounts[0].Id],
+            "Codex auto-start replaced the persistent account process");
+
+        var removedAccount = accounts[0];
+        var replacement = new CodexAppServerAccount(
+            "account-new",
+            Path.Combine(directory, "account-new"));
+        var updatedAccounts = accounts.Skip(1).Append(replacement).ToArray();
+        await pool.ReconcileAsync(updatedAccounts, CancellationToken.None);
+        Assert(WaitForProcessExit(processIds[removedAccount.Id], TimeSpan.FromSeconds(5)),
+            "removed Codex account process was left running");
+        Assert(pool.SessionCount == accountCount,
+            "Codex pool did not reconcile a dynamic account collection");
+        _ = await pool.ReadRateLimitsAsync(replacement, CancellationToken.None);
+        processIds.Remove(removedAccount.Id);
+        processIds[replacement.Id] = pool.GetProcessId(replacement.Id) ?? 0;
+
+        var stoppedProcessIds = processIds.Values.ToArray();
+        await pool.StopAllAsync();
+        Assert(pool.SessionCount == 0, "disabled Codex provider retained account sessions");
+        Assert(stoppedProcessIds.All(pid => WaitForProcessExit(pid, TimeSpan.FromSeconds(5))),
+            "disabled Codex provider left an app-server process running");
+
+        processIds.Clear();
+        await pool.ReconcileAsync(accounts.Take(3), CancellationToken.None);
+        foreach (var account in accounts.Take(3))
+        {
+            _ = await pool.ReadRateLimitsAsync(account, CancellationToken.None);
+            processIds[account.Id] = pool.GetProcessId(account.Id) ?? 0;
+        }
+        Assert(processIds.Values.All(pid => pid > 0),
+            "Codex sessions did not restart after the provider was re-enabled");
+    }
+    finally
+    {
+        await pool.DisposeAsync();
+        await pool.DisposeAsync();
+        foreach (var processId in processIds.Values.Where(pid => pid > 0))
+        {
+            Assert(WaitForProcessExit(processId, TimeSpan.FromSeconds(5)),
+                $"Codex app-server process {processId} survived pool disposal");
+        }
+        Directory.Delete(directory, recursive: true);
+    }
+}
+
+void TestCodexRateLimitAutoStartPolicy()
+{
+    const long resetAt = 10_000;
+    var grace = CodexRateLimitAutoStartPolicy.GracePeriodSeconds;
+
+    Assert(CodexRateLimitAutoStartPolicy.Evaluate(
+               false, resetAt, 0, resetAt + grace, "DONE") ==
+           CodexRateLimitAutoStartDecision.Disabled,
+        "disabled Codex quota auto-start became due");
+    Assert(CodexRateLimitAutoStartPolicy.Evaluate(
+               true, resetAt, 0, resetAt + grace - 1, "DONE") ==
+           CodexRateLimitAutoStartDecision.WaitingForWindow,
+        "Codex quota auto-start ignored its reset grace period");
+    Assert(CodexRateLimitAutoStartPolicy.Evaluate(
+               true, resetAt, 0, resetAt + grace, "TOOL") ==
+           CodexRateLimitAutoStartDecision.CodexBusy,
+        "Codex quota auto-start did not defer while Codex was busy");
+    Assert(CodexRateLimitAutoStartPolicy.Evaluate(
+               true, resetAt, 0, resetAt + grace, "DONE") ==
+           CodexRateLimitAutoStartDecision.Due,
+        "expired Codex quota window did not become due");
+    Assert(CodexRateLimitAutoStartPolicy.Evaluate(
+               true, resetAt, resetAt, resetAt + grace, "DONE") ==
+           CodexRateLimitAutoStartDecision.AlreadyHandled,
+        "Codex quota auto-start did not enforce at-most-once delivery");
+    Assert(CodexRateLimitAutoStartPolicy.SelectSchedule(
+               resetAt, 0, resetAt + 18_000, resetAt + grace) == resetAt + 18_000,
+        "a naturally advanced Codex quota window was not adopted");
+
+    const long now = 20_000;
+    const long fiveHoursInMinutes = 300;
+    var rollingReset = now + fiveHoursInMinutes * 60;
+    Assert(CodexRateLimitAutoStartPolicy.EvaluateEmptyWindow(
+               true, 0, fiveHoursInMinutes, rollingReset, 0, now, "DONE") ==
+           CodexRateLimitAutoStartDecision.Due,
+        "an unused Codex account with a rolling reset was not started immediately");
+    Assert(CodexRateLimitAutoStartPolicy.EvaluateEmptyWindow(
+               true, 0, fiveHoursInMinutes, rollingReset, now - 60, now, "DONE") ==
+           CodexRateLimitAutoStartDecision.AlreadyHandled,
+        "an unchanged zero-usage window could send repeatedly");
+    Assert(CodexRateLimitAutoStartPolicy.EvaluateEmptyWindow(
+               true, 1, fiveHoursInMinutes, rollingReset, 0, now, "DONE") ==
+           CodexRateLimitAutoStartDecision.WaitingForWindow,
+        "a started Codex quota window was mistaken for an unused account");
+    Assert(CodexRateLimitAutoStartPolicy.EvaluateEmptyWindow(
+               true, 0, fiveHoursInMinutes, rollingReset - 600, 0, now, "DONE") ==
+           CodexRateLimitAutoStartDecision.WaitingForWindow,
+        "a fixed Codex reset timestamp was mistaken for a rolling unused window");
+    Assert(CodexRateLimitAutoStartPolicy.EvaluateEmptyWindow(
+               true, 0, fiveHoursInMinutes, rollingReset, 0, now, "RUN") ==
+           CodexRateLimitAutoStartDecision.CodexBusy,
+        "an unused account started while Codex was busy");
+
+    var workerSource = File.ReadAllText(Path.Combine(
+        Directory.GetCurrentDirectory(), "widgets", "codex-status", "provider",
+        "CodexStatusWorker.cs"));
+    var poolSource = File.ReadAllText(Path.Combine(
+        Directory.GetCurrentDirectory(), "src", "loader", "Core",
+        "CodexAppServerPool.cs"));
+    Assert(poolSource.Contains("ephemeral = true", StringComparison.Ordinal) &&
+           poolSource.Contains("sandbox = \"readOnly\"", StringComparison.Ordinal),
+        "Codex quota auto-start is not ephemeral and read-only");
+    Assert(workerSource.IndexOf("TryClaimAutoStartRateLimitWindow", StringComparison.Ordinal) <
+           workerSource.IndexOf("appServers.RunAutoStartMessageAsync", StringComparison.Ordinal),
+        "Codex quota window is not durably claimed before sending");
+    Assert(workerSource.Contains("TryClaimAutoStartEmptyWindow", StringComparison.Ordinal),
+        "unused Codex accounts are not durably claimed before auto-starting");
+    Assert(workerSource.Contains("HasExpectedAutoStartResponse", StringComparison.Ordinal) &&
+           workerSource.Contains("ReportAutoStartRateLimitWindowOutput", StringComparison.Ordinal),
+        "Codex quota auto-start does not validate and log the real CLI response");
+    Assert(poolSource.Contains("start.ArgumentList.Add(\"app-server\")", StringComparison.Ordinal) &&
+           !poolSource.Contains("--listen", StringComparison.Ordinal),
+        "Codex app-server is not using the supported persistent stdio transport");
+
+    var nativeSource = File.ReadAllText(Path.Combine(
+        Directory.GetCurrentDirectory(), "src", "native", "taskbar-hook",
+        "taskbar_widgets_hook.cpp"));
+    Assert(nativeSource.Contains("Auto-start quota window: On", StringComparison.Ordinal) &&
+           nativeSource.Contains("toggleAutoStartRateLimitWindow", StringComparison.Ordinal),
+        "Codex account popup is missing the auto-start toggle");
+}
+
+void TestCodexSessionStates()
+{
+    var directory = Path.Combine(Path.GetTempPath(),
+        $"taskbar-widgets-codex-session-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(directory);
+    var path = Path.Combine(directory, "session.jsonl");
+    try
+    {
+        File.WriteAllLines(path,
+        [
+            """{"timestamp":"2026-08-27T08:00:00Z","type":"session_meta","payload":{"cwd":"C:\\work\\Repo","originator":"codex_cli_rs","source":"cli"}}""",
+            """{"timestamp":"2026-08-27T08:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"Fix the build"}}""",
+            """{"timestamp":"2026-08-27T08:00:02Z","type":"event_msg","payload":{"type":"task_started"}}""",
+            """{"timestamp":"2026-08-27T08:00:03Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"call-1"}}"""
+        ]);
+
+        var running = CodexSessionStateReader.ReadSession(path, File.GetLastWriteTimeUtc(path));
+        Assert(running.State == "TOOL" && running.Label == "TOOL",
+            "custom Codex tool call was not recognized as active");
+        Assert(running.Source == "Codex CLI" && running.Project == "Repo",
+            "Codex CLI source or project was not detected");
+        Assert(running.Title == "Fix the build",
+            "Codex task title was not extracted");
+
+        File.AppendAllLines(path,
+        [
+            """{"timestamp":"2026-08-27T08:00:04Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call-1"}}""",
+            """{"timestamp":"2026-08-27T08:00:05Z","type":"event_msg","payload":{"type":"task_complete"}}"""
+        ]);
+        var completed = CodexSessionStateReader.ReadSession(path, File.GetLastWriteTimeUtc(path));
+        Assert(completed.State == "IDLE" && completed.Label == "DONE",
+            "completed Codex turn was not recognized");
+
+        File.AppendAllLines(path,
+        [
+            """{"timestamp":"2026-08-27T08:00:06Z","type":"event_msg","payload":{"type":"task_started"}}""",
+            """{"timestamp":"2026-08-27T08:00:07Z","type":"event_msg","payload":{"type":"turn_aborted"}}"""
+        ]);
+        var stopped = CodexSessionStateReader.ReadSession(path, File.GetLastWriteTimeUtc(path));
+        Assert(stopped.State == "STOP" && stopped.Label == "STOP",
+            "interrupted Codex turn was not recognized");
+    }
+    finally
+    {
+        Directory.Delete(directory, recursive: true);
+    }
+}
+
+void TestOwnedProcessTreeCleanup()
+{
+    using var parent = Process.Start(new ProcessStartInfo
+    {
+        FileName = "powershell.exe",
+        UseShellExecute = false,
+        CreateNoWindow = true,
+        RedirectStandardInput = true,
+        RedirectStandardOutput = true,
+        RedirectStandardError = true,
+        ArgumentList =
+        {
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$null = [Console]::In.ReadLine(); " +
+            "$child = Start-Process -FilePath \"$env:SystemRoot\\System32\\ping.exe\" " +
+            "-ArgumentList '-t','127.0.0.1' -WindowStyle Hidden -PassThru; " +
+            "[Console]::Out.WriteLine($child.Id); [Console]::Out.Flush(); " +
+            "$child.WaitForExit()"
+        }
+    }) ?? throw new InvalidOperationException("process-tree test parent did not start");
+
+    ProcessJob? job = null;
+    var childPid = 0;
+    try
+    {
+        job = ProcessJob.TryAttach(parent);
+        Assert(job is not null, "test parent could not be attached to a Job Object");
+
+        parent.StandardInput.WriteLine("start");
+        parent.StandardInput.Flush();
+        var childLine = parent.StandardOutput.ReadLineAsync()
+            .WaitAsync(TimeSpan.FromSeconds(10))
+            .GetAwaiter()
+            .GetResult();
+        Assert(int.TryParse(childLine, out childPid) && childPid > 0,
+            $"process-tree test child did not report a pid: {childLine}");
+
+        job!.Dispose();
+        job = null;
+        Assert(ProcessTreeLifetime.TerminateAsync(parent, TimeSpan.FromSeconds(5))
+                .GetAwaiter().GetResult(),
+            "test parent did not exit after Job Object disposal");
+        Assert(WaitForProcessExit(childPid, TimeSpan.FromSeconds(5)),
+            "Job Object disposal left the test child process running");
+    }
+    finally
+    {
+        job?.Dispose();
+        ProcessTreeLifetime.TerminateAsync(parent, TimeSpan.FromSeconds(2))
+            .GetAwaiter().GetResult();
+        if (childPid > 0)
+        {
+            TryKillTestProcess(childPid);
+        }
+    }
+}
+
+bool WaitForProcessExit(int processId, TimeSpan timeout)
+{
+    try
+    {
+        using var process = Process.GetProcessById(processId);
+        return process.WaitForExit((int)timeout.TotalMilliseconds);
+    }
+    catch (ArgumentException)
+    {
+        return true;
+    }
+}
+
+void TryKillTestProcess(int processId)
+{
+    try
+    {
+        using var process = Process.GetProcessById(processId);
+        if (!process.HasExited)
+        {
+            process.Kill(entireProcessTree: true);
+            process.WaitForExit(2000);
+        }
+    }
+    catch
+    {
+        // Best-effort safety net for a failing process ownership test.
+    }
+}
+
 void TestWeatherLocationQuery()
 {
     var url = WeatherLocationQuery.Build(" Berlin ", "de");
@@ -96,6 +442,53 @@ void TestWeatherDayLabels()
         $"weather weekday labels must be English: {string.Join(", ", actual)}");
     Assert(WeatherDayLabel.Format(monday, isToday: true) == "Today",
         "current weather day label must be Today");
+}
+
+void TestWeatherInstances()
+{
+    var configPath = Path.GetTempFileName();
+    try
+    {
+        var config = new WidgetConfiguration();
+        var primary = config.Widgets.Single(widget => widget.WidgetId == "weather-static");
+        primary.Enabled = true;
+        primary.Settings["city"] = " Berlin ";
+        config.Widgets.Add(new WidgetInstanceConfiguration
+        {
+            Id = "weather-static-paris",
+            WidgetId = "weather-static",
+            InstanceId = "weather-static-paris",
+            Enabled = true,
+            Settings = new JsonObject { ["city"] = "Paris" }
+        });
+        config.Save(configPath);
+        var instances = WeatherWorker.ReadConfiguredCities(configPath);
+        Assert(instances.SequenceEqual(new[] { ("weather-static", "Berlin"), ("weather-static-paris", "Paris") }),
+            "weather instances must keep separate cities");
+        Assert(WidgetStateStore.PathFor("weather-static", "weather-static") ==
+               WidgetStateStore.PathFor("weather-static"), "the original weather state path must remain valid");
+        Assert(WidgetStateStore.PathFor("weather-static", "weather-static-paris").EndsWith(
+            Path.Combine("weather-static", "instance-weather-static-paris.json"), StringComparison.Ordinal),
+            "duplicate weather instances must have separate state files");
+        Assert(WeatherWorker.FormatLocation("Ankara", "Ankara") == "Ankara",
+            "the weather title must not repeat the city as the region");
+        Assert(WeatherWorker.FormatLocation("Paris", "Île-de-France") == "Paris, Île-de-France",
+            "a distinct region must still be displayed");
+    }
+    finally
+    {
+        File.Delete(configPath);
+    }
+}
+
+void TestDiskUsage()
+{
+    var usage = DiskUsageWorker.ReadUsage("system");
+    Assert(usage.Loaded && usage.UsedBytes > 0 && usage.UsedPercent is > 0 and <= 100,
+        "the Windows drive capacity could not be read");
+    Assert(usage.UsedBytes + usage.FreeBytes == (ulong)new DriveInfo(usage.Drive).TotalSize,
+        "used and free space must add up to the reported capacity");
+    Assert(!DiskUsageWorker.ReadUsage("invalid").Loaded, "an invalid drive must remain unavailable");
 }
 
 void TestParkingLotContract()
@@ -160,6 +553,94 @@ void TestTaskbarUiaButtonScanContract()
         "UIA scan does not include descendant app buttons");
     Assert(source.Contains("get_CurrentBoundingRectangle", StringComparison.Ordinal),
         "UIA button geometry is not read");
+}
+
+void TestTaskbarFoldersContract()
+{
+    using var document = JsonDocument.Parse("""
+        {
+          "source": { "appId": "Example.Source", "label": "Source" },
+          "destination": { "appId": "Example.Target", "label": "Target" }
+        }
+        """);
+    Assert(TaskbarFolderCommandContract.TryReadGroupArgument(
+            document.RootElement, out var argument),
+        "valid taskbar folder group arguments were rejected");
+    Assert(argument.Source.AppId == "Example.Source" &&
+           argument.Destination.AppId == "Example.Target",
+        "taskbar folder group arguments changed during validation");
+    var command = new WidgetCommand(
+        1, "folder-test", null, TaskbarFolderCommandContract.GroupAction,
+        document.RootElement.Clone(), DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+    Assert(WidgetCommandValidator.IsValid(
+            command, DateTimeOffset.UtcNow.ToUnixTimeSeconds()),
+        "taskbar folder command is not accepted by the command contract");
+
+    var nativePath = Path.Combine(
+        Directory.GetCurrentDirectory(), "src", "native", "taskbar-hook",
+        "taskbar_widgets_hook.cpp");
+    var native = File.ReadAllText(nativePath);
+    Assert(native.Contains("TaskbarWidgetsTaskbarFolderSlot", StringComparison.Ordinal) &&
+           native.Contains("InstallTaskbarFolderAnchorOverlay", StringComparison.Ordinal) &&
+           native.Contains("TaskbarWidgetsTaskbarFolderOverlay", StringComparison.Ordinal),
+        "taskbar folder does not use the native-button overlay path");
+    Assert(native.Contains("hidden.anchorPopup.IsOpen(false)", StringComparison.Ordinal),
+        "native taskbar folder overlay is not closed during restoration");
+    Assert(native.Contains("ShiftNativeTaskbarButtonsForFolderExpansion", StringComparison.Ordinal) &&
+           native.Contains("g_shiftedNativeTaskbarButtons", StringComparison.Ordinal),
+        "taskbar folder expansion does not shift neighboring native buttons");
+    Assert(!native.Contains("nextUiaScan = now + std::chrono::milliseconds(100)", StringComparison.Ordinal),
+        "high-frequency taskbar UI Automation scanning remains enabled");
+    Assert(native.Contains("SetTimer(", StringComparison.Ordinal) &&
+           native.Contains("TaskbarFolderDwellTimerProc", StringComparison.Ordinal) &&
+           native.Contains("CancelNativeTaskbarDrag", StringComparison.Ordinal),
+        "taskbar folder dwell timer or native reorder cancellation is missing");
+    Assert(native.Contains("removeTaskbarFolderMouseHooks", StringComparison.Ordinal) &&
+           native.Contains("if (g_taskbarFoldersRuntimeEnabled)", StringComparison.Ordinal) &&
+           native.Contains("UnhookWindowsHookEx(hook)", StringComparison.Ordinal),
+        "disabled taskbar folders retain their taskbar mouse hooks");
+    Assert(native.Contains("if (!g_taskbarFoldersRuntimeEnabled || !handle || !element)",
+               StringComparison.Ordinal) &&
+           native.Contains("ResetTaskbarFolderRuntimeStateOnCurrentThread",
+               StringComparison.Ordinal),
+        "disabled taskbar folders retain visual-tree observers or gesture state");
+
+    var servicePath = Path.Combine(
+        Directory.GetCurrentDirectory(), "src", "loader", "Core",
+        "TaskbarFolderService.cs");
+    var service = File.ReadAllText(servicePath);
+    Assert(!service.Contains("FileSystemWatcher", StringComparison.Ordinal) &&
+           !service.Contains("TaskbarFolderService.RunAsync", StringComparison.Ordinal) &&
+           service.Contains("internal static void Initialize()", StringComparison.Ordinal),
+        "disabled taskbar folders retain a managed watcher or background loop");
+
+    var settingsPath = Path.Combine(
+        Directory.GetCurrentDirectory(), "src", "settings", "src-tauri", "src",
+        "main.rs");
+    var settings = File.ReadAllText(settingsPath);
+    Assert(settings.Contains("enqueue_taskbar_folder_command", StringComparison.Ordinal) &&
+           settings.Contains("taskbarFoldersSetEnabled", StringComparison.Ordinal),
+        "Settings cannot wake the event-driven taskbar folder pipeline");
+    Assert(!native.Contains("WH_MOUSE_LL", StringComparison.Ordinal) &&
+           native.Contains("WH_MOUSE, TaskbarFolderMouseHookProc", StringComparison.Ordinal) &&
+           native.Contains("TaskbarFolderMouseHookProc", StringComparison.Ordinal) &&
+           native.Contains("ResumeNativeTaskbarDrag", StringComparison.Ordinal) &&
+           native.Contains("TaskbarWidgetsTaskbarFolderNativeDropPreview", StringComparison.Ordinal) &&
+           native.Contains("TaskbarWidgetsTaskbarFolderDragProxy", StringComparison.Ordinal) &&
+           native.Contains("request.targetTaskbar", StringComparison.Ordinal) &&
+           native.Contains("request.targetRectangle", StringComparison.Ordinal) &&
+           native.Contains("ShowTaskbarFolderDropPreviewOnCurrentThread", StringComparison.Ordinal) &&
+           native.Contains("state.nativeDragSuspended", StringComparison.Ordinal) &&
+           native.Contains("return 1;", StringComparison.Ordinal) &&
+           !native.Contains("observed.pointerReleased =", StringComparison.Ordinal),
+        "taskbar folder drag is not isolated to the taskbar UI thread");
+    Assert(native.Contains("g_taskbarFolderAnchorPositionTimer", StringComparison.Ordinal) &&
+           native.Contains("std::chrono::milliseconds(120)", StringComparison.Ordinal) &&
+           !native.Contains("layoutUpdated = element.LayoutUpdated", StringComparison.Ordinal),
+        "taskbar folder anchor position is not tracked safely");
+    Assert(native.Contains("Remove from folder", StringComparison.Ordinal) &&
+           native.Contains("button.ContextFlyout(contextMenu)", StringComparison.Ordinal),
+        "taskbar folder members do not expose a visible removal action");
 }
 
 void TestLocalDiscordVoiceDetectionContract()
@@ -265,6 +746,7 @@ void TestCommandValidation()
     var moveWidget = valid with { Action = "moveWidget", WidgetId = "weather-static" };
     var mediaPrevious = valid with { Action = "mediaPrevious", WidgetId = "media-player" };
     var mediaNext = valid with { Action = "mediaNext", WidgetId = "media-player" };
+    var toggleCodexWindow = valid with { Action = "toggleAutoStartRateLimitWindow" };
     var stale = valid with { CreatedAtUnix = now - 301 };
     Assert(WidgetCommandValidator.IsValid(valid, now), "valid command rejected");
     Assert(!WidgetCommandValidator.IsValid(invalidAction, now), "unknown command accepted");
@@ -272,7 +754,135 @@ void TestCommandValidation()
     Assert(WidgetCommandValidator.IsValid(moveWidget, now), "widget move command rejected");
     Assert(WidgetCommandValidator.IsValid(mediaPrevious, now), "previous media command rejected");
     Assert(WidgetCommandValidator.IsValid(mediaNext, now), "next media command rejected");
+    Assert(WidgetCommandValidator.IsValid(toggleCodexWindow, now),
+        "Codex quota-window toggle command rejected");
     Assert(!WidgetCommandValidator.IsValid(stale, now), "stale command accepted");
+}
+
+void TestAppGroupParser()
+{
+    var settings = new JsonObject
+    {
+        ["groupName"] = "  Daily Apps  ",
+        ["items"] = string.Join('\n',
+            "Editor|notepad.exe;Files|%SystemRoot%\\explorer.exe",
+            "Shortcut|%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Example.lnk",
+            "Missing delimiter",
+            "Script|unsafe.ps1",
+            "Control|bad\u0001.exe",
+            "Duplicate|NOTEPAD.EXE")
+    };
+
+    var parsed = AppGroupConfiguration.Parse(settings);
+    Assert(parsed.GroupName == "Daily Apps", "App Group name was not normalized");
+    Assert(parsed.Items.Count == 3, "invalid or duplicate App Group entries were retained");
+    Assert(parsed.Items.Select(item => item.Label).SequenceEqual(["Editor", "Files", "Shortcut"]),
+        "App Group item order changed");
+    Assert(parsed.Items.All(item => AppGroupConfiguration.IsValidItemId(item.ItemId)),
+        "App Group item id is not stable-id shaped");
+
+    var renamed = AppGroupConfiguration.Parse(new JsonObject
+    {
+        ["items"] = "Different label|Notepad.exe"
+    });
+    Assert(renamed.Items.Single().ItemId == parsed.Items[0].ItemId,
+        "App Group item id changed with label or target casing");
+
+    var tooMany = AppGroupConfiguration.Parse(new JsonObject
+    {
+        ["items"] = string.Join(';', Enumerable.Range(0, 20)
+            .Select(index => $"App {index}|tool-{index}.exe"))
+    });
+    Assert(tooMany.Items.Count == AppGroupConfiguration.MaximumItems,
+        "App Group item maximum was not enforced");
+
+    var oversized = AppGroupConfiguration.Parse(new JsonObject
+    {
+        ["items"] = $"Oversized|{new string('a', 2050)}.exe"
+    });
+    Assert(oversized.Items.Count == 0, "oversized App Group target was accepted");
+}
+
+void TestAppGroupLaunchCommandContract()
+{
+    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var itemId = AppGroupConfiguration.CreateStableItemId("notepad.exe");
+    using var validArguments = JsonDocument.Parse($$"""{"itemId":"{{itemId}}"}""");
+    var valid = new WidgetCommand(
+        1,
+        "app-group-command",
+        "app-group",
+        AppGroupConfiguration.LaunchAction,
+        validArguments.RootElement.Clone(),
+        now);
+    Assert(WidgetCommandValidator.IsValid(valid, now),
+        "App Group launch command was not allowlisted");
+
+    using var rawPathArguments = JsonDocument.Parse(
+        $$"""{"itemId":"{{itemId}}","target":"C:\\Windows\\notepad.exe"}""");
+    var rawPath = valid with { Arguments = rawPathArguments.RootElement.Clone() };
+    Assert(!WidgetCommandValidator.IsValid(rawPath, now),
+        "App Group command accepted a transported raw path");
+
+    using var pathAsIdArguments = JsonDocument.Parse(
+        """{"itemId":"C:\\Windows\\notepad.exe"}""");
+    var pathAsId = valid with { Arguments = pathAsIdArguments.RootElement.Clone() };
+    Assert(!WidgetCommandValidator.IsValid(pathAsId, now),
+        "App Group command accepted a path in place of itemId");
+
+    var serialized = JsonSerializer.Serialize(valid);
+    Assert(serialized.Contains(itemId, StringComparison.Ordinal) &&
+           !serialized.Contains("notepad.exe", StringComparison.OrdinalIgnoreCase),
+        "App Group command transported the configured target");
+
+    var accountManagerSource = File.ReadAllText(Path.Combine(
+        Directory.GetCurrentDirectory(), "src", "loader", "AccountManager.cs"));
+    Assert(accountManagerSource.Contains("AppGroupCommandHandler.TryLaunch", StringComparison.Ordinal) &&
+           accountManagerSource.Contains("envelope.WidgetId, itemId", StringComparison.Ordinal),
+        "loader does not resolve App Group launches by instanceId and itemId");
+}
+
+void TestAppGroupUnknownItemRejection()
+{
+    var directory = Path.Combine(Path.GetTempPath(), $"taskbar-widgets-app-group-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(directory);
+    try
+    {
+        var path = Path.Combine(directory, "config.json");
+        File.WriteAllText(path, """
+        {
+          "configVersion": 3,
+          "layout": { "mode": "row" },
+          "widgets": [
+            {
+              "id": "app-group",
+              "instanceId": "app-group",
+              "widgetId": "app-group",
+              "enabled": true,
+              "order": 0,
+              "position": { "anchorPercent": 100, "offsetPx": 0 },
+              "settings": { "groupName": "Apps", "items": "Editor|notepad.exe" }
+            }
+          ],
+          "rotation": { "intervalSeconds": 30, "widgetIds": [], "instanceIds": [] }
+        }
+        """);
+
+        Assert(!AppGroupCommandHandler.TryLaunch(
+                path,
+                "app-group",
+                "app-000000000000000000000000"),
+            "unknown App Group item was launched");
+        Assert(!AppGroupCommandHandler.TryLaunch(
+                path,
+                "../app-group",
+                AppGroupConfiguration.CreateStableItemId("notepad.exe")),
+            "unsafe App Group instance id was accepted");
+    }
+    finally
+    {
+        Directory.Delete(directory, recursive: true);
+    }
 }
 
 void TestMediaControlContract()
@@ -882,6 +1492,114 @@ void TestUnsafeInstanceIdNormalization()
     {
         Directory.Delete(directory, recursive: true);
     }
+}
+
+async Task<int> RunFakeCodexAppServerAsync()
+{
+    while (await Console.In.ReadLineAsync() is { } line)
+    {
+        JsonNode? request;
+        try
+        {
+            request = JsonNode.Parse(line.TrimStart('\uFEFF'));
+        }
+        catch
+        {
+            continue;
+        }
+
+        var method = request?["method"]?.GetValue<string>();
+        var id = request?["id"]?.GetValue<int?>();
+        if (id is null)
+        {
+            continue;
+        }
+
+        switch (method)
+        {
+            case "initialize":
+                await WriteFakeAppServerMessageAsync(new { id, result = new { } });
+                break;
+            case "account/rateLimits/read":
+                await WriteFakeAppServerMessageAsync(new
+                {
+                    id,
+                    result = new
+                    {
+                        rateLimits = new
+                        {
+                            planType = "test",
+                            primary = new
+                            {
+                                usedPercent = 12.0,
+                                windowDurationMins = 300,
+                                resetsAt = 20_000L
+                            },
+                            secondary = new
+                            {
+                                usedPercent = 34.0,
+                                windowDurationMins = 10_080,
+                                resetsAt = 30_000L
+                            }
+                        }
+                    }
+                });
+                break;
+            case "thread/start":
+                await WriteFakeAppServerMessageAsync(new
+                {
+                    id,
+                    result = new
+                    {
+                        thread = new
+                        {
+                            id = "thread-test",
+                            ephemeral = true
+                        }
+                    }
+                });
+                break;
+            case "turn/start":
+                await WriteFakeAppServerMessageAsync(new
+                {
+                    id,
+                    result = new { turn = new { id = "turn-test", status = "inProgress" } }
+                });
+                await WriteFakeAppServerMessageAsync(new
+                {
+                    method = "item/agentMessage/delta",
+                    @params = new { threadId = "thread-test", turnId = "turn-test", delta = "OK" }
+                });
+                await WriteFakeAppServerMessageAsync(new
+                {
+                    method = "turn/completed",
+                    @params = new
+                    {
+                        threadId = "thread-test",
+                        turn = new { id = "turn-test", status = "completed" }
+                    }
+                });
+                break;
+            case "thread/delete":
+                await WriteFakeAppServerMessageAsync(new { id, result = new { } });
+                break;
+            default:
+                await WriteFakeAppServerMessageAsync(new
+                {
+                    id,
+                    error = new { code = -32601, message = $"unsupported fake method: {method}" }
+                });
+                break;
+        }
+    }
+
+    return 0;
+}
+
+static async Task WriteFakeAppServerMessageAsync(object message)
+{
+    await Console.Out.WriteLineAsync(JsonSerializer.Serialize(message));
+    await Console.Out.FlushAsync();
 }
 
 void Assert(bool condition, string message)

@@ -9,6 +9,11 @@
 
 namespace taskbar_widgets {
 
+inline double SystemMeterTextRowHeight(double textScale) {
+    return std::isfinite(textScale)
+        ? std::round(12.0 * std::clamp(textScale, 1.0, 1.5)) : 12.0;
+}
+
 struct PositionedWidget {
     double width;
     int anchorPercent;

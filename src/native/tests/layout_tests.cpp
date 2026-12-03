@@ -1,4 +1,9 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
 #include "layout_math.h"
+#include "weather_display.h"
 #include "generated/widget_catalog.g.h"
 #include "../common/json_string.h"
 
@@ -34,7 +39,19 @@ int main() {
     assert(rightPosition.anchorPercent == 100 && rightPosition.offsetPx == 0);
     assert(ClampHostWidth(-10) == 1);
     assert(ClampHostWidth(5000) == 4096);
-    assert(taskbar_widgets::generated::kWidgets.size() == 10);
+    assert(taskbar_widgets::generated::kWidgets.size() == 11);
+    assert(taskbar_widgets::FormatWeatherTemperature(0, true) == L"32\u00B0F");
+    assert(taskbar_widgets::FormatWeatherTemperature(20, true) == L"68\u00B0F");
+    assert(taskbar_widgets::FormatWeatherTemperature(-40, true) == L"-40\u00B0F");
+    assert(taskbar_widgets::FormatWeatherTemperature(20, false) == L"20\u00B0C");
+    assert(taskbar_widgets::SystemMeterTextRowHeight(1.0) == 12.0);
+    assert(taskbar_widgets::SystemMeterTextRowHeight(1.25) == 15.0);
+    assert(taskbar_widgets::SystemMeterTextRowHeight(2.0) == 18.0);
+    auto appGroup = std::find_if(
+        taskbar_widgets::generated::kWidgets.begin(),
+        taskbar_widgets::generated::kWidgets.end(),
+        [](const auto& widget) { return widget.id == L"app-group"; });
+    assert(appGroup == taskbar_widgets::generated::kWidgets.end());
     auto cpu = std::find_if(
         taskbar_widgets::generated::kWidgets.begin(),
         taskbar_widgets::generated::kWidgets.end(),

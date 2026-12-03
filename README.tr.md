@@ -12,7 +12,7 @@
   <a href="https://github.com/pfcdev/TaskbarWidgets/releases/latest"><img alt="Son sürüm" src="https://img.shields.io/github/v/release/pfcdev/TaskbarWidgets?sort=semver&display_name=tag&style=flat-square" /></a>
   <a href="https://github.com/pfcdev/TaskbarWidgets/releases"><img alt="Toplam sürüm indirmeleri" src="https://img.shields.io/github/downloads/pfcdev/TaskbarWidgets/total?style=flat-square&label=downloads&color=8B5CF6" /></a>
   <img alt="Windows 11 x64" src="https://img.shields.io/badge/Windows%2011-x64-0078D4?style=flat-square&logo=windows11&logoColor=white" />
-  <a href="LICENSE"><img alt="MIT Lisansı" src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" /></a>
+  <a href="LICENSE"><img alt="Taskbar Widgets Lisansı 1.0" src="https://img.shields.io/badge/license-Taskbar_Widgets_1.0-2563eb?style=flat-square" /></a>
 </p>
 
 <p align="center">
@@ -32,7 +32,7 @@
 </p>
 
 Taskbar Widgets, **Windows 11 x64** görev çubuğuna canlı bilgiler ve kullanışlı
-kontroller ekleyen ücretsiz, açık kaynaklı bir uygulamadır. İstediğiniz
+kontroller ekleyen, kaynak kodu herkese açık ve ücretsiz bir uygulamadır. İstediğiniz
 widget'ları seçebilir, doğrudan görev çubuğunda sürükleyebilir ve hepsini tek bir
 Settings uygulamasından yönetebilirsiniz.
 
@@ -98,7 +98,7 @@ menüsünden Settings'i açabilir veya tüm widget'ları hızlıca açıp kapata
 
 - **Weather:** Konum, sıcaklık ve güncel hava koşulları.
 - **Steam Downloads:** Oyun adı, indirme ilerlemesi, hız ve boyut.
-- **Codex Status:** Aktif iş durumu, kota bilgileri ve yerel hesap kontrolleri.
+- **Codex Status:** Codex CLI, VS Code ve Antigravity iş durumları, kota bilgileri ve yerel hesap kontrolleri.
 - **Discord Voice:** Ses odası, katılımcılar, susturma durumu ve konuşan kişi halkası.
 - **Media Player:** Aktif Windows medya oturumu, kapak görseli ve oynat/duraklat.
 - **Parking Lot:** Dosya, klasör, bağlantı veya metni geçici olarak görev çubuğunda tutma.
@@ -159,6 +159,17 @@ göre otomatik uyarlar:
   <img src="assets/readme/media-dynamic/media-palette-05.gif" alt="Dinamik medya rengi 5" width="280" />
 </p>
 
+## Codex hesapları ve otomatik kota penceresi
+
+Codex widget'ına tıklayarak hesap değiştirebilir, giriş akışını başlatabilir,
+hesap silebilir ve açık olan VS Code/Antigravity pencerelerini aktif hesapla
+yeniden yükleyebilirsiniz. Aynı menüdeki **Auto-start quota window** anahtarı,
+Codex'in bildirdiği birincil kota sıfırlanma zamanı geldiğinde o hesapla tek bir
+geçici ve salt-okunur `OK` istemi çalıştırır. Hiç kullanılmamış bir hesabın `%0`
+kullanımla sürekli tam pencere kadar ileri kayan sıfırlanma zamanı bildirdiği de
+algılanır; bu durumda beklemeden ilk pencere başlatılır. Özellik varsayılan olarak
+kapalıdır, hesap bazında saklanır ve her pencere için en fazla bir kez denenir.
+
 ## İndirme seçenekleri
 
 | Paket | Kullanım | İndir |
@@ -212,7 +223,10 @@ Kaynaktan derleme, mimari ve widget geliştirme bilgileri:
 Güvenlik sorunlarını herkese açık issue yerine [SECURITY.md](SECURITY.md)
 üzerinden bildirin.
 
-Taskbar Widgets [MIT Lisansı](LICENSE) ile yayınlanır.
+v0.5.38 ile başlayarak, sürüm duyurusunda belirtilen sürümler [Taskbar Widgets License 1.0](LICENSE)
+ile yayımlanır. Değiştirilmiş sürümler izin verilen kanallarda ücretsiz indirilebilir ve kaynak kodu herkese açık olacak şekilde paylaşılabilir. Mağazada dağıtım için PFC'nin önceden yazılı izni gerekir.
+Daha önce MIT ile yayımlanan sürümler kendi lisans koşullarını korur.
+[Türkçe lisans çevirisi](docs/licensing/taskbar-widgets-license-1.0.tr.md) · [v0.5.36 lisansı](https://github.com/pfcdev/TaskbarWidgets/blob/v0.5.36/LICENSE)
 
 ---
 

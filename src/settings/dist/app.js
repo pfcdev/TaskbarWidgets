@@ -1,4 +1,5 @@
 const { invoke } = window.__TAURI__.core;
+const { t, getLanguage, setLanguage, languages, localizeShell } = window.TaskbarWidgetsI18n;
 
 const supportLinks = {
   github: "https://github.com/pfcdev/TaskbarWidgets",
@@ -8,7 +9,6 @@ const supportLinks = {
 };
 
 const widgetThumbnailTemplate = "./assets/widgets/widget-thumbnail-template.svg";
-
 const widgetPresentation = {
   "codex-status": { icon: "terminal", accent: "#5fd4ff", featured: true },
   "weather-static": { icon: "partly_cloudy_day", accent: "#f59e0b", featured: true },
@@ -18,6 +18,7 @@ const widgetPresentation = {
   "steam-download": { icon: "download", accent: "#66c0f4", featured: true },
   "system-cpu": { icon: "memory", accent: "#60a5fa", featured: true },
   "system-storage": { icon: "hard_drive", accent: "#34d399" },
+  "system-disk-usage": { icon: "hard_drive", accent: "#2dd4bf" },
   "system-network": { icon: "swap_vert", accent: "#22d3ee", featured: true },
   "system-memory": { icon: "developer_board", accent: "#c084fc" },
 };
@@ -40,6 +41,7 @@ const defaultWidgets = widgetCatalog.map((widget, index) => ({
   settings: Object.fromEntries((widget.settings || []).map((setting) => [setting.key, setting.default])),
 }));
 
+const weatherDesign = "weather-static";
 const defaults = {
   activeDesign: "codex-status",
   enabled: true,
@@ -115,6 +117,7 @@ let state = {
   webRenderHealth: {},
   voiceHelperInstalled: false,
   voiceHelperBusy: false,
+  taskbarFolders: { schemaVersion: 1, enabled: false, revision: 0, folders: [] },
   systemSources: { disks: [], interfaces: [] },
   runtimeCatalog: { widgets: [] },
   communityWidgetsDir: "",
@@ -122,8 +125,10 @@ let state = {
   releaseTimelineState: "idle",
   search: "",
   dirty: false,
-  status: "",
+  status: null,
   modalWidgetId: "",
+  selectedWeatherId: weatherDesign,
+  libraryWeatherDraft: null,
   installPreview: null,
   installSource: "",
   installError: "",
@@ -133,7 +138,9 @@ let state = {
   remoteLibrary: [],
   remoteLibraryState: "idle",
   remoteLibraryError: "",
+  libraryDownloadAllowed: null,
   remoteSearch: "",
+  telemetryConsent: null,
   communityLastCheckedAt: 0,
   communityUpdates: [],
 };
@@ -149,7 +156,16 @@ let communityUpdateTimer = 0;
 const locallyEditedWidgetPositions = new Set();
 
 function widgetById(id) {
-  return widgetCatalog.find((item) => item.id === id) || widgetCatalog[0];
+  const design = state.settings.widgets.find((item) => item.id === id)?.design || id;
+  return widgetCatalog.find((item) => item.id === design) || widgetCatalog[0];
+}
+
+function widgetName(widget) {
+  return widget.local ? widget.title : t(widget.title);
+}
+
+function widgetDescription(widget) {
+  return widget.local ? widget.description : t(widget.description);
 }
 
 function isKnownWidget(id) {
@@ -264,10 +280,16 @@ function normalizeRotation(list) {
 }
 
 function activeWidget() {
+  if (state.settings.activeDesign === weatherDesign) {
+    const current = weatherInstances().find((item) => item.id === state.selectedWeatherId);
+    if (current) return current;
+  }
   return widgetState(state.settings.activeDesign);
 }
 
 function widgetState(id) {
+  const exact = state.settings.widgets.find((item) => item.id === id);
+  if (exact) return exact;
   const design = widgetById(id).id;
   let widget = state.settings.widgets.find((item) => item.design === design);
   if (!widget) {
@@ -283,6 +305,29 @@ function widgetState(id) {
     state.settings.widgets.push(widget);
   }
   return widget;
+}
+
+function weatherInstances() {
+  return state.settings.widgets.filter((item) => item.design === weatherDesign);
+}
+
+function weatherCity(instance) {
+  return String(instance.settings.city || "").trim() || "Istanbul";
+}
+
+function widgetEntries() {
+  return widgetCatalog.flatMap((widget) => widget.id === weatherDesign
+    ? weatherInstances().map((instance) => ({ widget, instance }))
+    : [{ widget }]);
+}
+
+function widgetEntryName(widget, instance) {
+  return instance ? `${widgetName(widget)} · ${weatherCity(instance)}` : widgetName(widget);
+}
+
+function selectWidget(id) {
+  state.settings.activeDesign = widgetById(id).id;
+  if (state.settings.activeDesign === weatherDesign) state.selectedWeatherId = widgetState(id).id;
 }
 
 function enabledWidgets() {
@@ -309,6 +354,7 @@ function clampNumber(value, min, max, fallback) {
 }
 
 async function boot() {
+  localizeShell();
   try {
     const loaded = await invoke("load_state");
     state.appDir = loaded.appDir || "";
@@ -319,12 +365,20 @@ async function boot() {
     state.mediaStatus = loaded.mediaStatus || {};
     state.webRenderHealth = loaded.webRenderHealth || {};
     state.voiceHelperInstalled = Boolean(loaded.voiceHelperInstalled);
+    state.taskbarFolders = loaded.taskbarFolders || state.taskbarFolders;
     state.systemSources = loaded.systemSources || { disks: [], interfaces: [] };
     applyCommunityUpdateState(loaded.communityUpdateState);
   } catch (error) {
-    state.status = `Load failed: ${error}`;
+    setStatus("Load failed: {error}", { error });
   }
   render();
+  try {
+    state.telemetryConsent = await invoke("read_telemetry_consent");
+  } catch {
+    // An unreadable choice is treated as undecided.
+  }
+  if (state.page === "settings") renderPage();
+  if (state.telemetryConsent === null) openTelemetryConsent();
   await consumeSettingsOpenRequest();
   await consumeWidgetInstallRequest();
   settingsRequestTimer = setInterval(consumeSettingsOpenRequest, 500);
@@ -367,8 +421,8 @@ async function syncWidgetPositions() {
     );
     let changed = false;
     for (const current of state.settings.widgets) {
-      if (locallyEditedWidgetPositions.has(current.design)) continue;
-      const saved = incoming.find((widget) => widget.design === current.design);
+      if (locallyEditedWidgetPositions.has(current.id)) continue;
+      const saved = incoming.find((widget) => widget.id === current.id);
       if (!saved || (saved.positionPct === current.positionPct && saved.moveX === current.moveX)) continue;
       current.positionPct = saved.positionPct;
       current.moveX = saved.moveX;
@@ -422,6 +476,7 @@ async function consumeWidgetInstallRequest() {
 }
 
 function render() {
+  localizeShell();
   renderNavigation();
   renderPage();
   renderWidgetModal();
@@ -457,7 +512,7 @@ function renderNavigation() {
     button.classList.toggle("active", button.dataset.page === state.page);
     button.onclick = () => {
       state.page = button.dataset.page;
-      state.status = "";
+      state.status = null;
       render();
       if (state.page === "explore" && state.remoteLibraryState === "idle") {
         loadRemoteLibrary();
@@ -493,90 +548,106 @@ function renderPage() {
     page.innerHTML = helpPage();
     bindExternalLinks();
   } else {
+    const cityInput = page.querySelector("[data-library-weather-tools] [data-new-weather-city]:focus");
     page.innerHTML = libraryPage();
     bindLibraryPage();
+    if (cityInput && state.libraryWeatherDraft !== null) {
+      const restored = page.querySelector("[data-library-weather-tools] [data-new-weather-city]");
+      restored?.focus({ preventScroll: true });
+      restored?.setSelectionRange(cityInput.selectionStart, cityInput.selectionEnd);
+    }
   }
   localizeIcons();
 }
 
 function explorePage() {
-  const query = state.remoteSearch.trim().toLowerCase();
+  const query = state.remoteSearch.trim().toLocaleLowerCase(getLanguage());
   const widgets = state.remoteLibrary.filter((item) => !query ||
     [item.displayName, item.description, item.category, item.author?.name, item.id]
-      .join(" ").toLowerCase().includes(query));
+      .join(" ").toLocaleLowerCase(getLanguage()).includes(query));
   const body = state.remoteLibraryState === "loading"
-    ? `<div class="library-empty"><strong>Loading community library…</strong><span>Reading index.json and widget details.</span></div>`
+    ? `<div class="library-empty"><strong>${ui("Loading community library…")}</strong><span>${ui("Reading index.json and widget details.")}</span></div>`
     : state.remoteLibraryState === "error"
-      ? `<section class="fluent-card channel-card library-unavailable"><span class="status-chip">Library offline</span><h3>The remote library is not ready yet</h3><p>${escapeHtml(state.remoteLibraryError || "The server did not return a valid index.json.")}</p><button class="secondary-action" id="retry-remote-library" type="button"><span class="material-symbols-outlined">sync</span><span>Try Again</span></button></section>`
+      ? `<section class="fluent-card channel-card library-unavailable"><span class="status-chip">${ui("Library offline")}</span><h3>${ui("The remote library is not ready yet")}</h3><p title="${escapeAttr(state.remoteLibraryError)}">${ui(state.remoteLibraryError ? "Library request failed" : "The server did not return a valid index.json.")}</p><button class="secondary-action" id="retry-remote-library" type="button"><span class="material-symbols-outlined">sync</span><span>${ui("Try Again")}</span></button></section>`
       : widgets.length
         ? `<section class="remote-widget-grid">${widgets.map(remoteWidgetCard).join("")}</section>`
-        : `<div class="library-empty"><strong>No community widgets found</strong><span>${query ? "Try another search." : "The catalog is valid but currently empty."}</span></div>`;
+        : `<div class="library-empty"><strong>${ui("No community widgets found")}</strong><span>${ui(query ? "Try another search." : "The catalog is valid but currently empty.")}</span></div>`;
   return `${pageHeader("explore")}
     <section class="library-toolbar">
-      <div class="search-box"><span class="material-symbols-outlined">search</span><input id="remote-widget-search" value="${escapeAttr(state.remoteSearch)}" placeholder="Search community widgets…" /></div>
-      <button class="secondary-action" id="refresh-remote-library" type="button"><span class="material-symbols-outlined">sync</span><span>Refresh</span></button>
+      <div class="search-box"><span class="material-symbols-outlined">search</span><input id="remote-widget-search" value="${escapeAttr(state.remoteSearch)}" placeholder="${ui("Search community widgets…")}" /></div>
+      <button class="secondary-action" id="refresh-remote-library" type="button"><span class="material-symbols-outlined">sync</span><span>${ui("Refresh")}</span></button>
     </section>
+    ${state.libraryDownloadAllowed === false ? libraryVersionNotice() : ""}
     ${body}
     ${inlineStatus()}`;
 }
 
+const officialReleases = "https://github.com/pfcdev/TaskbarWidgets/releases/latest";
+
+function libraryVersionNotice() {
+  return `<section class="fluent-card library-version-notice" role="status">
+    <div><strong>${ui("Downloads are unavailable for this version")}</strong><p>${ui("This version can browse the library. Update Taskbar Widgets to download or update widgets.")}</p></div>
+    <button class="secondary-action" data-library-release type="button">${ui("View releases on GitHub")}</button>
+  </section>`;
+}
+
 const permissionCatalog = {
-  "accounts.list.read": ["high", "Kayıtlı hesapları görebilir", "Taskbar Widgets içinde kayıtlı hesapların listesini okuyabilir."],
-  "accounts.profile.read": ["high", "Hesap profillerini okuyabilir", "Kayıtlı hesapların profil ve kimlik bilgilerini okuyabilir."],
-  "accounts.history.read": ["critical", "Tüm hesap geçmişini okuyabilir", "Taskbar Widgets içindeki hesapların geçmiş kullanım bilgilerine erişebilir."],
-  "accounts.tokens.read": ["critical", "Hesap oturum bilgilerini okuyabilir", "Kayıtlı token ve oturum verilerine erişebilir."],
-  "accounts.active.write": ["high", "Aktif hesabı değiştirebilir", "Taskbar Widgets tarafından kullanılan aktif hesabı değiştirebilir."],
-  "accounts.delete": ["critical", "Hesapları silebilir", "Taskbar Widgets içinde kayıtlı hesapları silebilir."],
-  "filesystem.read": ["high", "Dosyaları okuyabilir", "Belirtilen dosya ve klasörlerin içeriğini okuyabilir."],
-  "filesystem.write": ["high", "Dosyaları değiştirebilir", "Belirtilen dosya ve klasörlerde veri oluşturabilir veya değiştirebilir."],
-  "filesystem.delete": ["critical", "Dosyaları silebilir", "Belirtilen dosya ve klasörlerdeki verileri silebilir."],
-  "filesystem.watch": ["medium", "Dosya değişikliklerini izleyebilir", "Belirtilen klasörlerdeki değişiklikleri arka planda takip edebilir."],
-  "filesystem.all": ["critical", "Tüm kullanıcı dosyalarına erişebilir", "Windows hesabınızın erişebildiği bütün dosyaları okuyabilir, değiştirebilir veya silebilir."],
-  "registry.read": ["high", "Registry verilerini okuyabilir", "Belirtilen Windows Registry anahtarlarını okuyabilir."],
-  "registry.write": ["high", "Registry verilerini değiştirebilir", "Belirtilen Windows Registry anahtarlarını oluşturabilir veya değiştirebilir."],
-  "registry.delete": ["critical", "Registry verilerini silebilir", "Belirtilen Windows Registry anahtarlarını silebilir."],
-  "registry.all": ["critical", "Registry üzerinde tam erişim kullanabilir", "Windows hesabınızın erişebildiği tüm Registry alanlarını okuyabilir ve değiştirebilir."],
-  "process.list": ["medium", "Çalışan uygulamaları görebilir", "Bilgisayarda çalışan process listesini ve temel bilgilerini okuyabilir."],
-  "process.start": ["high", "Program çalıştırabilir", "Bilgisayarınızda executable veya script başlatabilir."],
-  "process.stop": ["high", "Programları durdurabilir", "Çalışan process'leri sonlandırabilir."],
-  "process.control": ["critical", "Diğer programları kontrol edebilir", "Çalışan uygulamalara komut gönderebilir ve durumlarını değiştirebilir."],
-  "process.inject": ["critical", "Diğer process'lere kod yükleyebilir", "Çalışan uygulamaların belleğine kod yükleyebilir."],
-  "shell.execute": ["critical", "Komut çalıştırabilir", "PowerShell, Komut İstemi veya başka shell komutları yürütebilir."],
-  "shell.openExternal": ["medium", "Bağlantı ve dosya açabilir", "Varsayılan Windows uygulamalarıyla bağlantı veya dosya açabilir."],
-  "network.internet": ["medium", "İnternete bağlanabilir", "Belirtilen internet adresleriyle veri alışverişi yapabilir."],
-  "network.local": ["high", "Yerel ağa erişebilir", "Aynı ağdaki bilgisayar ve cihazlarla iletişim kurabilir."],
-  "network.listen": ["high", "Ağ bağlantısı kabul edebilir", "Bilgisayarınızda bir ağ portu açıp gelen bağlantıları kabul edebilir."],
-  "network.unrestricted": ["critical", "Sınırsız ağ erişimi kullanabilir", "İnternet ve yerel ağdaki tüm adreslerle sınırsız iletişim kurabilir."],
-  "windows.win32": ["high", "Win32 API kullanabilir", "Windows masaüstü ve sistem API'lerine erişebilir."],
-  "windows.winrt": ["high", "Windows Runtime API kullanabilir", "Windows Runtime özelliklerine erişebilir."],
-  "windows.com": ["high", "COM bileşenlerini kullanabilir", "Windows ve kurulu uygulamaların COM arayüzlerine erişebilir."],
-  "windows.wmi": ["high", "WMI sistem bilgilerine erişebilir", "WMI üzerinden sistem bilgisi okuyabilir veya işlem başlatabilir."],
-  "clipboard.read": ["high", "Panoyu okuyabilir", "Kopyaladığınız metin ve diğer pano verilerini okuyabilir."],
-  "clipboard.write": ["medium", "Panoyu değiştirebilir", "Windows panosunun içeriğini değiştirebilir."],
-  "notifications.show": ["low", "Bildirim gösterebilir", "Windows bildirim merkezinde bildirim oluşturabilir."],
-  camera: ["critical", "Kamerayı kullanabilir", "Bağlı kameradan görüntü alabilir."],
-  microphone: ["critical", "Mikrofonu kullanabilir", "Bağlı mikrofondan ses alabilir."],
-  location: ["high", "Konumunuzu okuyabilir", "Windows konum servisinden konum bilgisi alabilir."],
-  bluetooth: ["high", "Bluetooth cihazlarına erişebilir", "Yakındaki veya eşleştirilmiş Bluetooth cihazlarıyla iletişim kurabilir."],
-  usb: ["high", "USB cihazlarına erişebilir", "Bağlı USB cihazlarıyla iletişim kurabilir."],
-  "media.sessions.read": ["medium", "Çalan medyayı görebilir", "Windows medya oturumlarındaki parça, sanatçı ve oynatma durumunu okuyabilir."],
-  "media.playback.control": ["high", "Medya oynatmayı kontrol edebilir", "Oynat, duraklat, ileri ve geri komutları gönderebilir."],
-  "steam.downloads.read": ["high", "Steam indirmelerini okuyabilir", "Steam kütüphaneleri, manifestleri ve indirme durumunu okuyabilir."],
-  "steam.client.control": ["high", "Steam istemcisini kontrol edebilir", "Steam istemcisine komut gönderebilir veya Steam bağlantıları açabilir."],
-  "discord.state.read": ["high", "Discord durumunu okuyabilir", "Discord kullanıcı, kanal ve ses durumu bilgilerine erişebilir."],
-  "system.metrics.read": ["low", "Sistem performansını okuyabilir", "CPU, bellek, disk ve ağ kullanım metriklerini okuyabilir."],
-  "taskbar.control": ["high", "Görev çubuğunu kontrol edebilir", "Taskbar Widgets görev çubuğu yüzeyini ve yerleşimini değiştirebilir."],
-  "settings.read": ["medium", "Uygulama ayarlarını okuyabilir", "Taskbar Widgets ayarlarını okuyabilir."],
-  "settings.write": ["high", "Uygulama ayarlarını değiştirebilir", "Taskbar Widgets ayarlarını değiştirebilir."],
-  "system.fullAccess": ["critical", "Windows hesabınızda tam erişim kullanabilir", "Windows kullanıcı hesabınızın erişebildiği dosyalara, uygulamalara, hesaplara, Registry verilerine ve ağ kaynaklarına erişebilir."],
-  "system.administrator": ["critical", "Yönetici yetkisi isteyebilir", "Windows UAC onayıyla yönetici olarak çalışabilir ve sistem genelinde değişiklik yapabilir."],
-  "system.startup": ["high", "Windows başlangıcında çalışabilir", "Windows oturumu açıldığında otomatik olarak başlayabilir."],
-  "system.background": ["medium", "Arka planda çalışabilir", "Widget görünür değilken de arka planda çalışmaya devam edebilir."],
-  "legacy.network": ["medium", "İnternete bağlanabilir", "Listelenen HTTPS adreslerinden JSON verisi alabilir."],
-  "legacy.systemMetrics": ["low", "Sistem performansını okuyabilir", "İzin verilen CPU, bellek, disk veya ağ metriklerini okuyabilir."],
-  "legacy.openExternal": ["medium", "Bağlantı açabilir", "Listelenen internet adreslerini varsayılan tarayıcıda açabilir."],
-  "legacy.storage": ["low", "Özel widget depolaması kullanabilir", "Yalnızca kendi widget verilerini yerel olarak saklayabilir."],
-  "legacy.graphics": ["low", "Gelişmiş grafik kullanabilir", "WebGL veya sürekli animasyon çalıştırabilir."]
+  "accounts.list.read": ["high", "Can list saved accounts", "Can read the list of accounts saved in Taskbar Widgets."],
+  "accounts.profile.read": ["high", "Can read account profiles", "Can read profile and identity information from saved accounts."],
+  "accounts.history.read": ["critical", "Can read all account history", "Can access historical activity for accounts in Taskbar Widgets."],
+  "accounts.tokens.read": ["critical", "Can read account session data", "Can access saved tokens and session data."],
+  "accounts.active.write": ["high", "Can switch the active account", "Can change the active account used by Taskbar Widgets."],
+  "accounts.delete": ["critical", "Can delete accounts", "Can delete accounts saved in Taskbar Widgets."],
+  "filesystem.read": ["high", "Can read files", "Can read the contents of specified files and folders."],
+  "filesystem.write": ["high", "Can modify files", "Can create or change data in specified files and folders."],
+  "filesystem.delete": ["critical", "Can delete files", "Can delete data in specified files and folders."],
+  "filesystem.watch": ["medium", "Can watch for file changes", "Can monitor changes in specified folders in the background."],
+  "filesystem.all": ["critical", "Can access all user files", "Can read, change, or delete any file accessible to your Windows account."],
+  "registry.read": ["high", "Can read Windows Registry data", "Can read specified Windows Registry keys."],
+  "registry.write": ["high", "Can modify Windows Registry data", "Can create or change specified Windows Registry keys."],
+  "registry.delete": ["critical", "Can delete Windows Registry data", "Can delete specified Windows Registry keys."],
+  "registry.all": ["critical", "Can fully access the Windows Registry", "Can read and modify all Registry areas accessible to your Windows account."],
+  "process.list": ["medium", "Can list running applications", "Can read the list of running processes and basic details about them."],
+  "process.start": ["high", "Can start programs", "Can start executables or scripts on your computer."],
+  "process.stop": ["high", "Can stop programs", "Can terminate running processes."],
+  "process.control": ["critical", "Can control other programs", "Can send commands to running applications and change their state."],
+  "process.inject": ["critical", "Can load code into other processes", "Can load code into the memory of running applications."],
+  "shell.execute": ["critical", "Can run shell commands", "Can run PowerShell, Command Prompt, or other shell commands."],
+  "shell.openExternal": ["medium", "Can open links and files", "Can open links or files in their default Windows applications."],
+  "network.internet": ["medium", "Can connect to the internet", "Can exchange data with specified internet addresses."],
+  "network.local": ["high", "Can access the local network", "Can communicate with computers and devices on the same network."],
+  "network.listen": ["high", "Can accept network connections", "Can open a network port on your computer and accept incoming connections."],
+  "network.unrestricted": ["critical", "Can use unrestricted network access", "Can communicate with any address on the internet or local network."],
+  "windows.win32": ["high", "Can use the Win32 API", "Can access Windows desktop and system APIs."],
+  "windows.winrt": ["high", "Can use the Windows Runtime API", "Can access Windows Runtime features."],
+  "windows.com": ["high", "Can use COM components", "Can access COM interfaces in Windows and installed applications."],
+  "windows.wmi": ["high", "Can access WMI system information", "Can read system information or start operations through WMI."],
+  "clipboard.read": ["high", "Can read the clipboard", "Can read copied text and other clipboard data."],
+  "clipboard.write": ["medium", "Can modify the clipboard", "Can change the contents of the Windows clipboard."],
+  "notifications.show": ["low", "Can display notifications", "Can show notifications in Windows Notification Center."],
+  camera: ["critical", "Can use the camera", "Can access images from a connected camera."],
+  microphone: ["critical", "Can use the microphone", "Can access audio from a connected microphone."],
+  location: ["high", "Can read your location", "Can get location information from Windows Location Service."],
+  bluetooth: ["high", "Can access Bluetooth devices", "Can communicate with nearby or paired Bluetooth devices."],
+  usb: ["high", "Can access USB devices", "Can communicate with connected USB devices."],
+  "media.sessions.read": ["medium", "Can see what media is playing", "Can read the track, artist, and playback status from Windows media sessions."],
+  "media.playback.control": ["high", "Can control media playback", "Can send play, pause, next, and previous commands."],
+  "steam.downloads.read": ["high", "Can read Steam downloads", "Can read Steam libraries, manifests, and download status."],
+  "steam.client.control": ["high", "Can control the Steam client", "Can send commands to Steam or open Steam links."],
+  "discord.state.read": ["high", "Can read Discord status", "Can access Discord user, channel, and voice status information."],
+  "system.metrics.read": ["low", "Can read system performance", "Can read CPU, memory, disk, and network metrics."],
+  "taskbar.control": ["high", "Can control the taskbar", "Can change the Taskbar Widgets taskbar surface and layout."],
+  "settings.read": ["medium", "Can read application settings", "Can read Taskbar Widgets settings."],
+  "settings.write": ["high", "Can modify application settings", "Can change Taskbar Widgets settings."],
+  "system.fullAccess": ["critical", "Can use full access to your Windows account", "Can access files, apps, accounts, Registry data, and network resources available to your Windows account."],
+  "system.administrator": ["critical", "Can request administrator access", "Can run as administrator with Windows UAC approval and change system-wide settings."],
+  "system.startup": ["high", "Can run when Windows starts", "Can start automatically when you sign in to Windows."],
+  "system.background": ["medium", "Can run in the background", "Can keep running in the background while the widget is hidden."],
+  "legacy.network": ["medium", "Can connect to the internet", "Can fetch JSON data from the listed HTTPS addresses."],
+  "legacy.systemMetrics": ["low", "Can read system performance", "Can read the permitted CPU, memory, disk, or network metrics."],
+  "legacy.openExternal": ["medium", "Can open links", "Can open the listed internet addresses in your default browser."],
+  "legacy.storage": ["low", "Can use private widget storage", "Can store only its own widget data locally."],
+  "legacy.graphics": ["low", "Can use advanced graphics", "Can use WebGL or run continuous animations."]
 };
 
 function permissionEntries(permissions) {
@@ -597,14 +668,17 @@ function permissionEntries(permissions) {
 }
 
 function permissionInfo(request) {
-  const [risk, title, description] = permissionCatalog[request.id] || ["high", request.id, "Bu widget bu sistem yetkisini kullanmak istiyor."];
+  const [risk, title, description] = Object.hasOwn(permissionCatalog, request.id)
+    ? permissionCatalog[request.id]
+    : ["high", request.id, "This widget requests access to this system capability."];
   const scope = Array.isArray(request.scope) ? request.scope.join(", ") : request.scope;
-  return { risk, title, description, scope: scope ? String(scope) : "" };
+  return { risk, title: t(title), description: t(description), scope: scope ? String(scope) : "" };
 }
 
 function permissionLabel(request) {
   const info = permissionInfo(request);
-  return `${info.title}${info.scope ? `: ${info.scope}` : ""}${request.optional ? " (isteğe bağlı)" : ""}`;
+  const permission = info.scope ? `${info.title}: ${info.scope}` : info.title;
+  return request.optional ? t("{permission} (optional)", { permission }) : permission;
 }
 
 function compareVersions(left, right) {
@@ -623,6 +697,7 @@ function compareVersions(left, right) {
 }
 
 function remoteUpdateFor(widgetId) {
+  if (state.libraryDownloadAllowed === false) return null;
   const installed = widgetCatalog.find((item) => item.id === widgetId && item.local);
   const remote = state.remoteLibrary.find((item) => item.id === widgetId);
   if (installed && remote && compareVersions(remote.version, installed.version) > 0) return remote;
@@ -644,7 +719,8 @@ function applyCommunityUpdateState(updateState) {
 function remoteWidgetCard(widget) {
   const installedWidget = widgetCatalog.find((item) => item.id === widget.id);
   const installed = Boolean(installedWidget);
-  const updateAvailable = installedWidget?.local && compareVersions(widget.version, installedWidget.version) > 0;
+  const blocked = state.libraryDownloadAllowed !== true;
+  const updateAvailable = !blocked && installedWidget?.local && compareVersions(widget.version, installedWidget.version) > 0;
   const permissions = permissionEntries(widget.permissions);
   return `<article class="fluent-card remote-widget-card" style="--accent:#5fd4ff">
     ${widgetThumbnail("Explore widget artwork")}
@@ -652,18 +728,18 @@ function remoteWidgetCard(widget) {
       <div class="remote-widget-head"><span class="widget-icon"><span class="material-symbols-outlined">extension</span></span><span class="status-chip">${escapeHtml(widget.category || "Community")}</span><span class="status-chip">${widget.renderer === "web" ? "Legacy Web" : widget.renderer === "native" ? "Native XAML" : "Native DSL"}</span></div>
       <h3>${escapeHtml(widget.displayName)}</h3>
       <p>${escapeHtml(widget.description)}</p>
-      <div class="remote-author">By <strong>${escapeHtml(widget.author?.name || "Unknown author")}</strong> · v${escapeHtml(widget.version)}</div>
-      <div class="permission-chips">${permissions.length ? permissions.map((request) => `<span class="permission-chip-${escapeAttr(permissionInfo(request).risk)}">${escapeHtml(permissionLabel(request))}</span>`).join("") : "<span>No additional permissions</span>"}</div>
-      ${updateAvailable ? `<div class="update-version-line"><strong>Update available</strong><span>v${escapeHtml(installedWidget.version)} → v${escapeHtml(widget.version)}</span></div>` : ""}
-      <button class="${installed && !updateAvailable ? "secondary-action" : "accent-action"}" data-download-remote="${escapeAttr(widget.id)}" type="button" ${installed && !updateAvailable ? "disabled" : ""}>
-        <span class="material-symbols-outlined">${updateAvailable ? "sync" : installed ? "check_circle" : "download"}</span><span>${updateAvailable ? "Review & Update" : installed ? "Installed" : "Review & Install"}</span>
+      <div class="remote-author">${ui("By")} <strong>${escapeHtml(widget.author?.name || "Unknown author")}</strong> · v${escapeHtml(widget.version)}</div>
+      <div class="permission-chips">${permissions.length ? permissions.map((request) => `<span class="permission-chip-${escapeAttr(permissionInfo(request).risk)}">${escapeHtml(permissionLabel(request))}</span>`).join("") : `<span>${ui("No additional permissions")}</span>`}</div>
+      ${updateAvailable ? `<div class="update-version-line"><strong>${ui("Update available")}</strong><span>v${escapeHtml(installedWidget.version)} → v${escapeHtml(widget.version)}</span></div>` : ""}
+      <button class="${blocked || (installed && !updateAvailable) ? "secondary-action" : "accent-action"}" data-download-remote="${escapeAttr(widget.id)}" type="button" ${blocked || (installed && !updateAvailable) ? "disabled" : ""}>
+        <span class="material-symbols-outlined">${blocked ? "download" : updateAvailable ? "sync" : installed ? "check_circle" : "download"}</span><span>${ui(blocked ? "Download unavailable" : updateAvailable ? "Review & Update" : installed ? "Installed" : "Review & Install")}</span>
       </button>
     </div>
   </article>`;
 }
 
 function widgetThumbnail(label = "Widget artwork") {
-  return `<div class="widget-thumbnail"><img src="${widgetThumbnailTemplate}" alt="${escapeAttr(label)}" /><span>Template</span></div>`;
+  return `<div class="widget-thumbnail"><img src="${widgetThumbnailTemplate}" alt="${escapeAttr(label)}" /><span>${ui("Template")}</span></div>`;
 }
 
 async function loadRemoteLibrary(force = false) {
@@ -672,10 +748,12 @@ async function loadRemoteLibrary(force = false) {
   state.remoteLibraryError = "";
   if (state.page === "explore") renderPage();
   try {
-    state.remoteLibrary = await invoke("fetch_remote_library");
+    const response = await invoke("fetch_remote_library");
+    state.remoteLibrary = response.widgets;
+    state.libraryDownloadAllowed = response.downloadAllowed === true;
     state.remoteLibraryState = "ready";
     state.communityLastCheckedAt = Date.now();
-    state.communityUpdates = state.remoteLibrary.map((remote) => {
+    state.communityUpdates = (state.libraryDownloadAllowed ? state.remoteLibrary : []).map((remote) => {
       const installed = widgetCatalog.find((item) => item.id === remote.id && item.local);
       return installed && compareVersions(remote.version, installed.version) > 0
         ? { widgetId: remote.id, installedVersion: installed.version, availableVersion: remote.version, displayName: remote.displayName }
@@ -696,6 +774,7 @@ function bindExplorePage() {
   });
   document.getElementById("refresh-remote-library")?.addEventListener("click", () => loadRemoteLibrary(true));
   document.getElementById("retry-remote-library")?.addEventListener("click", () => loadRemoteLibrary(true));
+  document.querySelector("[data-library-release]")?.addEventListener("click", () => openExternalUrl(officialReleases));
   document.querySelectorAll("[data-download-remote]").forEach((button) => {
     button.addEventListener("click", () => downloadAndReviewWidget(button.dataset.downloadRemote, button));
   });
@@ -709,7 +788,14 @@ async function downloadAndReviewWidget(widgetId, button = null) {
     setStatus("Package verified");
     await openWidgetInstall(download.source, download.advertisedPermissions);
   } catch (error) {
-    setStatus(`Download failed: ${error}`);
+    if (String(error) === "unsupported_app_version") {
+      state.libraryDownloadAllowed = false;
+      state.page = "explore";
+      setStatus("Downloads are unavailable for this version");
+      render();
+      return;
+    }
+    setStatus("Download failed: {error}", { error });
     if (button) button.disabled = false;
   }
 }
@@ -720,7 +806,7 @@ async function removeCommunityWidget(widgetId, ask = true) {
   if (!manifest || manifest.trusted ||
       (!manifest.local && manifest.renderer !== "declarative" && manifest.renderer !== "native" && manifest.renderer !== "web")) return;
   const title = manifest.title || manifest.displayName || widgetId;
-  if (ask && !window.confirm(`Remove ${title}? All instances and saved settings for this widget will be removed.`)) return;
+  if (ask && !window.confirm(t("Remove {title}? All instances and saved settings for this widget will be removed.", { title }))) return;
   try {
     await invoke("remove_community_widget", { widgetId });
     state.settings.widgets = state.settings.widgets.filter((item) => item.design !== widgetId);
@@ -736,7 +822,7 @@ async function removeCommunityWidget(widgetId, ask = true) {
     await saveSettings(`${title} removed`);
     render();
   } catch (error) {
-    setStatus(`Remove failed: ${error}`);
+    setStatus("Remove failed: {error}", { error });
   }
 }
 
@@ -747,36 +833,36 @@ function developerPage() {
   return `${pageHeader("developer")}
     <div class="developer-grid">
     <section class="fluent-card channel-card developer-card developer-folder-card">
-      <div class="developer-card-head"><span class="widget-icon"><span class="material-symbols-outlined">folder_open</span></span><div><h3>Community widget folder</h3><p>Install and manage local development packages.</p></div></div>
+      <div class="developer-card-head"><span class="widget-icon"><span class="material-symbols-outlined">folder_open</span></span><div><h3>${ui("Community widget folder")}</h3><p>${ui("Install and manage local development packages.")}</p></div></div>
       <code class="developer-path">${escapeHtml(state.communityWidgetsDir || "%LocalAppData%\\TaskbarWidgets\\CommunityWidgets")}</code>
       <div class="developer-actions">
-        <button class="accent-action" id="open-community-folder" type="button"><span class="material-symbols-outlined">folder_open</span><span>Open Folder</span></button>
-        <button class="secondary-action" id="install-community-folder" type="button"><span class="material-symbols-outlined">add</span><span>Install Folder</span></button>
-        <button class="secondary-action" id="install-community-package" type="button"><span class="material-symbols-outlined">download</span><span>Install .twidget</span></button>
-        <button class="secondary-action" id="reload-community-catalog" type="button"><span class="material-symbols-outlined">sync</span><span>Reload</span></button>
+        <button class="accent-action" id="open-community-folder" type="button"><span class="material-symbols-outlined">folder_open</span><span>${ui("Open Folder")}</span></button>
+        <button class="secondary-action" id="install-community-folder" type="button"><span class="material-symbols-outlined">add</span><span>${ui("Install Folder")}</span></button>
+        <button class="secondary-action" id="install-community-package" type="button"><span class="material-symbols-outlined">download</span><span>${ui("Install .twidget")}</span></button>
+        <button class="secondary-action" id="reload-community-catalog" type="button"><span class="material-symbols-outlined">sync</span><span>${ui("Reload")}</span></button>
       </div>
     </section>
     <section class="fluent-card channel-card developer-card">
-      <div class="developer-card-head"><span class="widget-icon"><span class="material-symbols-outlined">developer_board</span></span><div><h3>Web renderer diagnostics</h3><p>Runtime state for approved web widgets.</p></div></div>
+      <div class="developer-card-head"><span class="widget-icon"><span class="material-symbols-outlined">developer_board</span></span><div><h3>${ui("Web renderer diagnostics")}</h3><p>${ui("Runtime state for approved web widgets.")}</p></div></div>
       <div class="diagnostics-card">
         ${statusRow("Active installation", state.appDir || "Unavailable")}
-        ${statusRow("RenderHost", renderHealth.status || "stopped")}
+        ${statusRow("RenderHost", t(renderHealth.status || "stopped"))}
         ${statusRow("Isolation", "Separate process · WebView2 Composition")}
         ${renderHealth.error ? statusRow("Last error", renderHealth.error) : ""}
       </div>
-      <p class="developer-note">RenderHost and Edge processes stay stopped until an approved web widget is enabled.</p>
+      <p class="developer-note">${ui("RenderHost and Edge processes stay stopped until an approved web widget is enabled.")}</p>
     </section>
     </div>
-    <section class="widget-library-list" aria-label="Community validation results">
+    <section class="widget-library-list" aria-label="${ui("Community validation results")}">
       ${community.length ? community.map((item) => `<article class="widget-library-row ${item.valid ? "enabled" : ""}">
         <div class="widget-icon"><span class="material-symbols-outlined">${item.valid ? "check_circle" : "warning"}</span></div>
-        <div class="widget-library-copy"><div class="widget-library-title"><h3>${escapeHtml(item.displayName || item.id)}</h3><span>${item.valid ? "Local / Unverified" : "Rejected"}</span></div>
+        <div class="widget-library-copy"><div class="widget-library-title"><h3>${escapeHtml(item.displayName || item.id)}</h3><span>${ui(item.valid ? "Local / Unverified" : "Rejected")}</span></div>
         <p>${escapeHtml(item.error || (item.valid ? `${item.id} · ${item.version}` : "Validation failed"))}</p></div>
-        <button class="icon-button" data-remove-community="${escapeAttr(item.id)}" type="button" title="Remove local widget"><span class="material-symbols-outlined">close</span></button>
-      </article>`).join("") : `<div class="library-empty"><strong>No local widgets</strong><span>Copy a widget folder here or run twdev dev.</span></div>`}
+        <button class="icon-button" data-remove-community="${escapeAttr(item.id)}" type="button" title="${ui("Remove local widget")}"><span class="material-symbols-outlined">close</span></button>
+      </article>`).join("") : `<div class="library-empty"><strong>${ui("No local widgets")}</strong><span>${ui("Copy a widget folder here or run twdev dev.")}</span></div>`}
     </section>
     <section class="fluent-card channel-card developer-card developer-cli-card">
-      <div class="developer-card-head"><span class="widget-icon"><span class="material-symbols-outlined">terminal</span></span><div><h3>Developer CLI</h3><p>Common commands for creating and validating a widget.</p></div></div>
+      <div class="developer-card-head"><span class="widget-icon"><span class="material-symbols-outlined">terminal</span></span><div><h3>${ui("Developer CLI")}</h3><p>${ui("Common commands for creating and validating a widget.")}</p></div></div>
       <div class="developer-command-list"><code>twdev init com.example.clock</code><code>twdev validate ./com.example.clock</code><code>twdev dev ./com.example.clock</code><code>twdev pack ./com.example.clock</code></div>
     </section>
     ${inlineStatus()}`;
@@ -785,7 +871,7 @@ function developerPage() {
 function bindDeveloperPage() {
   document.getElementById("open-community-folder")?.addEventListener("click", async () => {
     try { await invoke("open_widget_libraries"); setStatus("Community folder opened"); }
-    catch (error) { setStatus(`Open failed: ${error}`); }
+    catch (error) { setStatus("Open failed: {error}", { error }); }
   });
   const installFromPicker = async (directory) => {
     try {
@@ -794,7 +880,7 @@ function bindDeveloperPage() {
         : { multiple: false, filters: [{ name: "Taskbar Widget", extensions: ["twidget"] }] });
       if (!source) return;
       await openWidgetInstall(source);
-    } catch (error) { setStatus(`Install failed: ${error}`); }
+    } catch (error) { setStatus("Install failed: {error}", { error }); }
   };
   document.getElementById("install-community-folder")?.addEventListener("click", () => installFromPicker(true));
   document.getElementById("install-community-package")?.addEventListener("click", () => installFromPicker(false));
@@ -811,7 +897,7 @@ function bindDeveloperPage() {
       state.runtimeCatalog = loaded.widgetCatalog || { widgets: [] };
       state.webRenderHealth = loaded.webRenderHealth || {};
       setStatus("Catalog reloaded"); render();
-    } catch (error) { setStatus(`Reload failed: ${error}`); }
+    } catch (error) { setStatus("Reload failed: {error}", { error }); }
   });
 }
 
@@ -819,18 +905,18 @@ function helpPage() {
   return `${pageHeader("help")}
     <section class="fluent-card help-intro">
       <span class="help-mark"><span class="material-symbols-outlined">help</span></span>
-      <div><h3>How can we help?</h3><p>Start with the project documentation, ask the community, or send feedback directly through GitHub Issues.</p></div>
+      <div><h3>${ui("How can we help?")}</h3><p>${ui("Start with the project documentation, ask the community, or send feedback directly through GitHub Issues.")}</p></div>
     </section>
-    <section class="help-link-grid" aria-label="Project links">
+    <section class="help-link-grid" aria-label="${ui("Project links")}">
       ${helpLinkCard("github", "terminal", "GitHub", "Source code, releases, documentation, and issue tracking.")}
       ${helpLinkCard("reddit", "forum", "Reddit", "Join the Taskbar Widgets discussion and share widget ideas.")}
       ${helpLinkCard("x", "chat_bubble", "X", "Follow project announcements and short development updates.")}
     </section>
     <section class="fluent-card help-steps">
-      <h3>Quick help</h3>
-      <div class="help-step"><span>1</span><div><strong>A widget is not visible</strong><p>Open Installed, turn the widget on, then check Explorer Integration under Settings.</p></div></div>
-      <div class="help-step"><span>2</span><div><strong>A community widget will not install</strong><p>Open Developer and review its validation result and requested permissions.</p></div></div>
-      <div class="help-step"><span>3</span><div><strong>Something is not working</strong><p>Use Feedback in the sidebar to open a pre-filled GitHub issue.</p></div></div>
+      <h3>${ui("Quick help")}</h3>
+      <div class="help-step"><span>1</span><div><strong>${ui("A widget is not visible")}</strong><p>${ui("Open Installed, turn the widget on, then check Explorer Integration under Settings.")}</p></div></div>
+      <div class="help-step"><span>2</span><div><strong>${ui("A community widget will not install")}</strong><p>${ui("Open Developer and review its validation result and requested permissions.")}</p></div></div>
+      <div class="help-step"><span>3</span><div><strong>${ui("Something is not working")}</strong><p>${ui("Use Feedback in the sidebar to open a pre-filled GitHub issue.")}</p></div></div>
     </section>
     ${inlineStatus()}`;
 }
@@ -838,7 +924,7 @@ function helpPage() {
 function helpLinkCard(key, icon, title, description) {
   return `<button class="fluent-card help-link-card" data-external-url="${escapeAttr(supportLinks[key])}" type="button">
     <span class="widget-icon"><span class="material-symbols-outlined">${icon}</span></span>
-    <span><strong>${escapeHtml(title)}</strong><small>${escapeHtml(description)}</small></span>
+    <span><strong>${escapeHtml(title)}</strong><small>${ui(description)}</small></span>
     <span class="material-symbols-outlined">open_in_new</span>
   </button>`;
 }
@@ -854,7 +940,7 @@ async function openExternalUrl(url) {
   try {
     await window.__TAURI__.shell.open(url);
   } catch (error) {
-    setStatus(`Link could not be opened: ${error}`);
+    setStatus("Link could not be opened: {error}", { error });
   }
 }
 
@@ -863,74 +949,104 @@ function pageHeader(pageId = state.page) {
   return `
     <header class="page-header">
       <div>
-        <h2>${escapeHtml(meta.title)}</h2>
-        <p>${escapeHtml(meta.description)}</p>
+        <h2>${ui(meta.title)}</h2>
+        <p>${ui(meta.description)}</p>
       </div>
       <div class="save-pill ${state.dirty ? "dirty" : ""}">
         <span class="material-symbols-outlined">${state.dirty ? "pending" : "check_circle"}</span>
-        ${state.dirty ? "Unsaved" : "Saved"}
+        ${ui(state.dirty ? "Unsaved" : "Saved")}
       </div>
     </header>
   `;
 }
 
 function libraryPage() {
-  const filtered = widgetCatalog.filter((widget) => {
-    const q = state.search.trim().toLowerCase();
+  const q = state.search.trim().toLocaleLowerCase(getLanguage());
+  const filtered = widgetEntries().filter(({ widget, instance }) => {
     if (!q) return true;
-    return [widget.title, widget.category, widget.description, widget.authorName].join(" ").toLowerCase().includes(q);
+    return [widget.title, widgetName(widget), widget.category, t(widget.category),
+      widget.description, widgetDescription(widget), widget.authorName, instance ? weatherCity(instance) : ""]
+      .join(" ").toLocaleLowerCase(getLanguage()).includes(q);
   });
+  const checked = state.communityLastCheckedAt
+    ? new Date(state.communityLastCheckedAt).toLocaleTimeString(getLanguage(), { hour: "2-digit", minute: "2-digit" })
+    : "";
+  const otherRows = filtered.filter(({ instance }) => !instance);
+  const weatherRows = filtered.filter(({ instance }) => instance);
   return `
     ${pageHeader("library")}
     <section class="library-toolbar">
       <div class="search-box">
         <span class="material-symbols-outlined">search</span>
-        <input id="widget-search" value="${escapeAttr(state.search)}" placeholder="Search widgets..." />
+        <input id="widget-search" value="${escapeAttr(state.search)}" placeholder="${ui("Search widgets...")}" />
       </div>
       <div class="library-toolbar-actions">
-        <span class="library-count">${filtered.length} widget${filtered.length === 1 ? "" : "s"}${state.communityLastCheckedAt ? ` · checked ${new Date(state.communityLastCheckedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}</span>
-        <button class="secondary-action" id="check-community-updates" type="button"><span class="material-symbols-outlined">sync</span><span>Check Updates</span></button>
+        <span class="library-count">${ui(filtered.length === 1 ? "{count} widget" : "{count} widgets", { count: filtered.length })}${checked ? ` · ${ui("Checked: {time}", { time: checked })}` : ""}</span>
+        <button class="secondary-action" id="check-community-updates" type="button"><span class="material-symbols-outlined">sync</span><span>${ui("Check Updates")}</span></button>
       </div>
     </section>
 
-    <section class="widget-library-list" aria-label="Available widgets">
+    <section class="widget-library-list" aria-label="${ui("Available widgets")}">
       ${filtered.length
-        ? filtered.map(widgetLibraryRow).join("")
-        : `<div class="library-empty"><strong>No widgets found</strong><span>Try a different search.</span></div>`}
+        ? otherRows.map(({ widget }) => widgetLibraryRow(widget)).join("") +
+          (weatherRows.length ? libraryWeatherGroup(weatherRows) : "")
+        : `<div class="library-empty"><strong>${ui("No widgets found")}</strong><span>${ui("Try a different search.")}</span></div>`}
     </section>
   `;
 }
 
-function widgetLibraryRow(widget) {
-  const enabled = isWidgetEnabled(widget.id);
+function libraryWeatherGroup(rows) {
+  return `
+    <section class="widget-library-list weather-library" aria-labelledby="weather-library-title">
+      <div class="weather-library-tools" data-library-weather-tools>
+        <div class="weather-library-header">
+          <h3 id="weather-library-title">${ui("Weather")}</h3>
+          <div data-weather-editor ${state.libraryWeatherDraft === null ? "" : "hidden"}>
+            <button class="accent-action" type="button" data-add-weather>
+              <span class="material-symbols-outlined">add</span><span>${ui("Add city")}</span>
+            </button>
+          </div>
+        </div>
+        ${weatherCityAddForm(state.libraryWeatherDraft)}
+      </div>
+      ${rows.map(({ widget, instance }) => widgetLibraryRow(widget, instance)).join("")}
+    </section>
+  `;
+}
+
+function widgetLibraryRow(widget, instance) {
+  const id = instance?.id || widget.id;
+  const name = widgetEntryName(widget, instance);
+  const enabled = isWidgetEnabled(id);
   const update = remoteUpdateFor(widget.id);
   return `
-    <article class="widget-library-row ${enabled ? "enabled" : ""}" style="--accent:${widget.accent}" data-open-widget="${widget.id}" role="button" tabindex="0" aria-label="Open ${escapeAttr(widget.title)} settings">
-      ${widgetThumbnail(`${widget.title} artwork`)}
+    <article class="widget-library-row ${enabled ? "enabled" : ""}" style="--accent:${widget.accent}" data-open-widget="${escapeAttr(id)}" role="button" tabindex="0" aria-label="${ui("Open {name} settings", { name })}">
+      ${widgetThumbnail(t("{name} artwork", { name: widgetName(widget) }))}
       <div class="widget-library-copy">
         <div class="widget-library-title">
           <span class="widget-accent-dot"></span>
-          <h3>${escapeHtml(widget.title)}</h3>
-          <span>${escapeHtml(widget.category)}</span>
+          <h3>${escapeHtml(name)}</h3>
+          <span>${ui(widget.category)}</span>
         </div>
-        <p>${escapeHtml(widget.description)}</p>
-        <small class="installed-author">By ${escapeHtml(widget.authorName || "Taskbar Widgets")}</small>
-        ${update ? `<div class="installed-update"><strong>Update available</strong><span>v${escapeHtml(widget.version)} → v${escapeHtml(update.version)}</span></div>` : ""}
+        <p>${escapeHtml(widgetDescription(widget))}</p>
+        <small class="installed-author">${ui("By {author}", { author: widget.authorName || "Taskbar Widgets" })}</small>
+        ${update ? `<div class="installed-update"><strong>${ui("Update available")}</strong><span>v${escapeHtml(widget.version)} → v${escapeHtml(update.version)}</span></div>` : ""}
       </div>
       <div class="installed-widget-actions">
-        ${update ? `<button class="secondary-action compact-action" data-update-community="${escapeAttr(widget.id)}" type="button"><span class="material-symbols-outlined">sync</span><span>Update</span></button>` : ""}
-        ${widget.local ? `<button class="native-icon-action danger-action" data-remove-installed="${escapeAttr(widget.id)}" type="button" title="Remove widget" aria-label="Remove ${escapeAttr(widget.title)}"><span class="material-symbols-outlined">delete</span></button>` : ""}
-        ${toggleButton(widget.id)}
+        ${update ? `<button class="secondary-action compact-action" data-update-community="${escapeAttr(widget.id)}" type="button"><span class="material-symbols-outlined">sync</span><span>${ui("Update")}</span></button>` : ""}
+        ${widget.local ? `<button class="native-icon-action danger-action" data-remove-installed="${escapeAttr(widget.id)}" type="button" title="${ui("Remove widget")}" aria-label="${ui("Remove {name}", { name: widgetName(widget) })}"><span class="material-symbols-outlined">delete</span></button>` : ""}
+        ${toggleButton(id, name)}
       </div>
     </article>
   `;
 }
 
-function toggleButton(id) {
+function toggleButton(id, name = widgetName(widgetById(id))) {
   const enabled = isWidgetEnabled(id);
-  return `<label class="widget-toggle-control" title="${enabled ? "Disable" : "Enable"} ${escapeAttr(widgetById(id).title)}">
-    <span>${enabled ? "On" : "Off"}</span>
-    <span class="win-toggle"><input type="checkbox" data-toggle-widget="${escapeAttr(id)}" ${enabled ? "checked" : ""} aria-label="${enabled ? "Disable" : "Enable"} ${escapeAttr(widgetById(id).title)}" /><span><i></i></span></span>
+  const label = ui(enabled ? "Disable {name}" : "Enable {name}", { name });
+  return `<label class="widget-toggle-control" title="${label}">
+    <span>${ui(enabled ? "On" : "Off")}</span>
+    <span class="win-toggle"><input type="checkbox" data-toggle-widget="${escapeAttr(id)}" ${enabled ? "checked" : ""} aria-label="${label}" /><span><i></i></span></span>
   </label>`;
 }
 
@@ -940,8 +1056,8 @@ function rotationPage() {
     ${pageHeader("rotation")}
     <section class="rotation-header">
       <div>
-        <h3>Active Sequence</h3>
-        <p>Choose widgets and arrange the order used by Slider Rotation.</p>
+        <h3>${ui("Active Sequence")}</h3>
+        <p>${ui("Choose widgets and arrange the order used by Slider Rotation.")}</p>
       </div>
       ${settingToggle("rotationEnabled", "Enable Rotation", state.settings.rotationEnabled, "large")}
     </section>
@@ -949,21 +1065,21 @@ function rotationPage() {
     <div class="rotation-layout">
       <section class="sequence-column">
         <div class="sequence-head">
-          <h3><span class="material-symbols-outlined">view_timeline</span> Active Sequence</h3>
+          <h3><span class="material-symbols-outlined">view_timeline</span> ${ui("Active Sequence")}</h3>
           <button class="text-action" id="enable-all-rotation" type="button">
             <span class="material-symbols-outlined">add</span>
-            Add Widgets
+            ${ui("Add Widgets")}
           </button>
         </div>
         <div class="sequence-list">
           ${queue.map((id, index) => sequenceItem(id, index)).join("")}
-          <div class="drop-zone">Drop new widget here</div>
+          <div class="drop-zone">${ui("Drop new widget here")}</div>
         </div>
       </section>
       <aside class="rotation-options fluent-card">
-        <div class="rotation-option-copy"><span class="material-symbols-outlined">history</span><div><strong>Slide Interval</strong><p>Time before moving to the next widget.</p></div></div>
-        <div class="rotation-interval-input"><input type="number" min="5" max="3600" data-setting="rotationIntervalSecs" value="${escapeAttr(state.settings.rotationIntervalSecs)}" /><span>sec</span></div>
-        <div class="rotation-summary"><span>${queue.length}</span><small>widgets in sequence</small></div>
+        <div class="rotation-option-copy"><span class="material-symbols-outlined">history</span><div><strong>${ui("Slide Interval")}</strong><p>${ui("Time before moving to the next widget.")}</p></div></div>
+        <div class="rotation-interval-input"><input type="number" min="5" max="3600" data-setting="rotationIntervalSecs" value="${escapeAttr(state.settings.rotationIntervalSecs)}" /><span>${ui("sec")}</span></div>
+        <div class="rotation-summary"><span>${queue.length}</span><small>${ui("widgets in sequence")}</small></div>
       </aside>
     </div>
     ${inlineStatus()}
@@ -977,13 +1093,13 @@ function sequenceItem(id, index) {
       <div class="drag-handle"><span class="material-symbols-outlined">drag_indicator</span></div>
       <div class="sequence-icon"><span class="material-symbols-outlined">${widget.icon}</span></div>
       <div class="sequence-copy">
-        <strong>${escapeHtml(widget.title)}</strong>
-        <small>Queue #${index + 1}</small>
+        <strong>${escapeHtml(widgetName(widget))}</strong>
+        <small>${ui("Queue #{position}", { position: index + 1 })}</small>
       </div>
       <select data-transition="${widget.id}">
-        <option value="fade">Fade</option>
-        <option value="slide_up" selected>Slide Up</option>
-        <option value="slide_left">Slide Left</option>
+        <option value="fade">${ui("Fade")}</option>
+        <option value="slide_up" selected>${ui("Slide Up")}</option>
+        <option value="slide_left">${ui("Slide Left")}</option>
       </select>
       <button class="icon-button" data-move="${widget.id}" data-dir="-1" ${index === 0 ? "disabled" : ""} type="button">
         <span class="material-symbols-outlined">keyboard_arrow_up</span>
@@ -1000,18 +1116,37 @@ function sequenceItem(id, index) {
 
 function settingsPage() {
   const current = widgetById(state.settings.activeDesign);
+  const selected = current.id === weatherDesign ? activeWidget().id : current.id;
   return `
     ${pageHeader("settings")}
     <div class="settings-stack">
       <section class="fluent-card settings-section">
-        <div class="settings-section-head"><div class="section-title"><span class="material-symbols-outlined">tune</span><div><h3>Current Widget Settings</h3><p>Choose a widget, then adjust only its available options.</p></div></div></div>
+        <div class="setting-row">
+          <div><strong>${ui("Language")}</strong><p>${ui("Choose the display language for Settings.")}</p></div>
+          <select id="settings-language" aria-label="${ui("Language")}">
+            ${Object.entries(languages).map(([id, label]) =>
+              `<option value="${id}" lang="${id}" ${id === getLanguage() ? "selected" : ""}>${ui(label)}</option>`).join("")}
+          </select>
+        </div>
+      </section>
+      <section class="fluent-card settings-section">
+        <div class="setting-row">
+          <div><strong>${ui("Automatic error reporting")}</strong><p>${ui(state.telemetryConsent === true ? "Reporting is on" : "Reporting is off")}</p></div>
+          <button class="secondary-action" id="reporting-settings" type="button">${ui("Manage reporting")}</button>
+        </div>
+      </section>
+      <section class="fluent-card settings-section">
+        <div class="settings-section-head"><div class="section-title"><span class="material-symbols-outlined">tune</span><div><h3>${ui("Current Widget Settings")}</h3><p>${ui("Choose a widget, then adjust only its available options.")}</p></div></div></div>
         <div class="current-widget-toolbar">
           <div class="current-widget-identity" style="--accent:${current.accent}">
             <span class="widget-icon"><span class="material-symbols-outlined">${current.icon}</span></span>
-            <div><strong>${escapeHtml(current.title)}</strong><small>${escapeHtml(current.category)} · ${isWidgetEnabled(current.id) ? "Enabled" : "Disabled"}</small></div>
+            <div><strong>${escapeHtml(widgetName(current))}</strong><small>${ui(current.category)} · ${ui(activeWidget().enabled ? "Enabled" : "Disabled")}</small></div>
           </div>
-          <label class="widget-select-field"><span>Widget</span><select id="active-widget-select">
-            ${widgetCatalog.map((widget) => `<option value="${escapeAttr(widget.id)}" ${state.settings.activeDesign === widget.id ? "selected" : ""}>${escapeHtml(widget.title)}</option>`).join("")}
+          <label class="widget-select-field"><span>${ui("Widget")}</span><select id="active-widget-select">
+            ${widgetEntries().map(({ widget, instance }) => {
+              const id = instance?.id || widget.id;
+              return `<option value="${escapeAttr(id)}" ${selected === id ? "selected" : ""}>${escapeHtml(widgetEntryName(widget, instance))}</option>`;
+            }).join("")}
           </select></label>
         </div>
         <div class="current-widget-fields">
@@ -1020,16 +1155,18 @@ function settingsPage() {
         </div>
       </section>
 
+      ${taskbarFoldersSettingsCard()}
+
       <section class="fluent-card settings-section">
-        <div class="settings-section-head"><div class="section-title"><span class="material-symbols-outlined">extension</span><div><h3>Explorer Integration</h3><p>Control the taskbar runtime without restarting Windows.</p></div></div></div>
+        <div class="settings-section-head"><div class="section-title"><span class="material-symbols-outlined">extension</span><div><h3>${ui("Explorer Integration")}</h3><p>${ui("Control the taskbar runtime without restarting Windows.")}</p></div></div></div>
         ${runtimeControlPanel()}
       </section>
 
       <section class="fluent-card settings-section danger-section">
-        <div class="settings-section-head"><div class="section-title"><span class="material-symbols-outlined">warning</span><div><h3>Danger Zone</h3><p>Restore the last settings saved on this computer.</p></div></div></div>
+        <div class="settings-section-head"><div class="section-title"><span class="material-symbols-outlined">warning</span><div><h3>${ui("Danger Zone")}</h3><p>${ui("Restore the last settings saved on this computer.")}</p></div></div></div>
         <div class="setting-row">
-          <div><strong>Reset to Saved Settings</strong><p>Discard unsaved local edits and reload the settings file.</p></div>
-          <button class="outline-danger" id="reset-settings" type="button">Reset</button>
+          <div><strong>${ui("Reset to Saved Settings")}</strong><p>${ui("Discard unsaved local edits and reload the settings file.")}</p></div>
+          <button class="outline-danger" id="reset-settings" type="button">${ui("Reset")}</button>
         </div>
       </section>
     </div>
@@ -1037,13 +1174,89 @@ function settingsPage() {
   `;
 }
 
+function openTelemetryConsent() {
+  if (document.getElementById("telemetry-consent")) return;
+  const dialog = document.createElement("dialog");
+  dialog.id = "telemetry-consent";
+  dialog.className = "reporting-dialog";
+  dialog.setAttribute("aria-labelledby", "reporting-title");
+  const detailItems = [
+    "Error reports record the failing component, error type, code location when available, and how often it occurred. They omit error text, logs, and file paths.",
+    "Windows build and Taskbar Widgets version help identify which releases and Windows builds are affected.",
+    "RAM and CPU are sampled from the Taskbar Widgets background process. The report includes the average RAM used and average share of available CPU capacity.",
+    "Widget usage records the widget ID and how long it was switched on or active on the taskbar. In rotation mode, only the displayed widget is counted as active. Widget settings and contents are omitted.",
+    "A random ID created for reporting links reports from the same Windows user installation. It is unrelated to your account or hardware identifiers.",
+    "The application sends a report about once an hour while it runs. You can turn reporting off at any time in Settings. This stops future reports and discards unsent data.",
+  ];
+  dialog.innerHTML = `<form class="reporting-form">
+    <h2 id="reporting-title">${ui("Automatic error reporting")}</h2>
+    <p>${ui("Automatic reports help us find and fix errors in Taskbar Widgets. Would you like to enable error and usage reporting?")}</p>
+    <label class="reporting-choice"><input name="enabled" type="checkbox" ${state.telemetryConsent !== false ? "checked" : ""}>${ui("Send error and usage reports")}</label>
+    <details class="reporting-details"><summary>${ui("Details")}</summary><ul>${detailItems.map((item) => `<li>${ui(item)}</li>`).join("")}</ul></details>
+    <p class="reporting-error" role="alert" hidden></p>
+    <footer><button class="accent-action" type="submit">${ui("Save")}</button></footer>
+  </form>`;
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  dialog.querySelector("form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const button = form.querySelector("button");
+    const enabled = form.elements.enabled.checked;
+    button.disabled = true;
+    try {
+      await invoke("save_telemetry_consent", { enabled });
+      state.telemetryConsent = enabled;
+      dialog.close();
+      if (state.page === "settings") {
+        renderPage();
+        document.getElementById("reporting-settings")?.focus();
+      }
+    } catch {
+      const error = dialog.querySelector(".reporting-error");
+      error.textContent = t("Reporting preference could not be saved. Try again.");
+      error.hidden = false;
+      button.disabled = false;
+    }
+  });
+  document.body.append(dialog);
+  dialog.showModal();
+  dialog.querySelector("input").focus();
+}
+
+function taskbarFoldersSettingsCard() {
+  const feature = state.taskbarFolders || {};
+  const folders = Array.isArray(feature.folders) ? feature.folders : [];
+  const enabled = Boolean(feature.enabled);
+  const folderRows = folders.length
+    ? folders.map((folder) => {
+        const members = Array.isArray(folder.members) ? folder.members : [];
+        return `<div class="setting-row">
+          <div><strong>${escapeHtml(folder.name || "Apps")}</strong><p>${escapeHtml(members.map((member) => member.label || member.appId).join(" · "))}</p></div>
+          <span class="status-chip">${ui(members.length === 1 ? "{count} app" : "{count} apps", { count: members.length })}</span>
+        </div>`;
+      }).join("")
+    : `<div class="setting-row"><div><strong>${ui("No folders yet")}</strong><p>${ui("Turn the feature on, then drag one pinned taskbar app over another.")}</p></div><span class="status-chip">${ui("Ready")}</span></div>`;
+  return `<section class="fluent-card settings-section">
+    <div class="settings-section-head"><div class="section-title"><span class="material-symbols-outlined">folder_copy</span><div><h3>${ui("Taskbar Folders")}</h3><p>${ui("Group pinned applications inside their real taskbar button slot. This is a Windows integration feature, not a widget.")}</p></div></div></div>
+    <div class="setting-row">
+      <div><strong>${ui("Enable Taskbar Folders")}</strong><p>${ui("Drag a taskbar icon onto another icon. Hover over the closed folder to reveal its apps.")}</p></div>
+      <label class="win-toggle"><input id="taskbar-folders-enabled" type="checkbox" ${enabled ? "checked" : ""} /><span><i></i></span></label>
+    </div>
+    ${folderRows}
+    <div class="setting-row">
+      <div><strong>${ui("Restore native taskbar icons")}</strong><p>${ui("Clears every folder and immediately restores the original application buttons.")}</p></div>
+      <button class="outline-danger" id="clear-taskbar-folders" type="button" ${folders.length ? "" : "disabled"}>${ui("Clear folders")}</button>
+    </div>
+  </section>`;
+}
+
 function systemMeterTabs() {
-  const ids = ["system-cpu", "system-storage", "system-network", "system-memory"];
+  const ids = ["system-cpu", "system-storage", "system-disk-usage", "system-network", "system-memory"];
   const widgets = state.settings.widgets.filter((widget) => ids.includes(widget.design)).sort((a, b) => a.order - b.order);
-  return `<div class="system-meter-tabs" aria-label="System meter order">
+  return `<div class="system-meter-tabs" aria-label="${ui("System meter order")}">
     ${widgets.map((widget) => `<button draggable="true" data-system-meter-tab="${widget.design}" class="${state.settings.activeDesign === widget.design ? "active" : ""}" type="button">
-      <span class="system-tab-check"><input type="checkbox" data-system-tab-enabled="${widget.design}" ${widget.enabled ? "checked" : ""} aria-label="Enable ${escapeAttr(widgetById(widget.design).title)}" /></span>
-      <span>${escapeHtml(widgetById(widget.design).title)}</span><i></i>
+      <span class="system-tab-check"><input type="checkbox" data-system-tab-enabled="${widget.design}" ${widget.enabled ? "checked" : ""} aria-label="${ui("Enable {name}", { name: widgetName(widgetById(widget.design)) })}" /></span>
+      <span>${escapeHtml(widgetName(widgetById(widget.design)))}</span><i></i>
     </button>`).join("")}
   </div>`;
 }
@@ -1053,41 +1266,36 @@ function currentWidgetSettingsFields() {
   const manifest = widgetById(id);
   if (manifest?.local) return communityWidgetSettingsFields(manifest);
   if (id.startsWith("system-")) return systemWidgetSettingsFields(id);
-  if (id === "weather-static") {
-    return `
-      ${textSetting("weatherCity", "City", "Weather location name.", state.settings.weatherCity, "Istanbul")}
-      ${selectSetting("weatherTempUnit", "Temperature Unit", "Display format.", state.settings.weatherTempUnit, [["C", "Celsius"], ["F", "Fahrenheit"]])}
-    `;
-  }
+  if (id === weatherDesign) return weatherSettingsFields(activeWidget());
   if (id === "discord-voice") {
     const discordWidget = activeWidget();
     const discordDisplayMode = discordWidget.settings?.displayMode || "avatars";
     const helperStatus = state.voiceHelperInstalled ? "Installed" : "Optional";
     const helperAction = state.voiceHelperInstalled
-      ? `<button class="outline-danger" data-remove-voice-helper type="button" ${state.voiceHelperBusy ? "disabled" : ""}><span class="material-symbols-outlined">delete</span><span>Remove helper</span></button>`
-      : `<button class="accent-action" data-install-voice-helper type="button" ${state.voiceHelperBusy ? "disabled" : ""}><span class="material-symbols-outlined">bolt</span><span>Enable instant detection</span></button>`;
+      ? `<button class="outline-danger" data-remove-voice-helper type="button" ${state.voiceHelperBusy ? "disabled" : ""}><span class="material-symbols-outlined">delete</span><span>${ui("Remove helper")}</span></button>`
+      : `<button class="accent-action" data-install-voice-helper type="button" ${state.voiceHelperBusy ? "disabled" : ""}><span class="material-symbols-outlined">bolt</span><span>${ui("Enable instant detection")}</span></button>`;
     return `
       ${settingToggle("discordEnabled", "Discord Detection", state.settings.discordEnabled)}
       ${settingToggle("discordBackgroundEnabled", "Widget Background", state.settings.discordBackgroundEnabled)}
       ${instanceRadioSetting("displayMode", "Theme", discordDisplayMode, [["avatars", "Avatars"], ["channel", "Voice room"]])}
       <div class="setting-row">
-        <div><strong>Local Discord Detection</strong><p>Reads the active voice channel and participant rows from the normal Discord window. No Discord application, OAuth login, or client secret is required.</p></div>
-        <span class="status-chip">Automatic</span>
+        <div><strong>${ui("Local Discord Detection")}</strong><p>${ui("Reads the active voice channel and participant rows from the normal Discord window. No Discord application, OAuth login, or client secret is required.")}</p></div>
+        <span class="status-chip">${ui("Automatic")}</span>
       </div>
       <div class="voice-helper-card">
         <div class="voice-helper-head">
-          <div><strong>Instant Speaking Detection</strong><p>Makes the green speaking ring react immediately instead of waiting for Discord's periodic status update.</p></div>
-          <span class="status-chip">${helperStatus}</span>
+          <div><strong>${ui("Instant Speaking Detection")}</strong><p>${ui("Makes the green speaking ring react immediately instead of waiting for Discord's periodic status update.")}</p></div>
+          <span class="status-chip">${ui(helperStatus)}</span>
         </div>
         ${state.voiceHelperInstalled
           ? settingToggle("discordRealTimeVoiceEnabled", "Use instant detection", state.settings.discordRealTimeVoiceEnabled)
           : ""}
         <div class="discord-trust-note">
           <span class="material-symbols-outlined">verified_user</span>
-          <p><strong>Discord stays untouched.</strong> Taskbar Widgets never changes Discord, adds anything to it, or listens to or records your calls. The optional Windows helper only notices when someone starts or stops speaking so the green ring can react instantly.</p>
+          <p><strong>${ui("Discord stays untouched.")}</strong> ${ui("Taskbar Widgets never changes Discord, adds anything to it, or listens to or records your calls. The optional Windows helper only notices when someone starts or stops speaking so the green ring can react instantly.")}</p>
         </div>
-        <p class="voice-helper-consent">Windows asks for permission once when this helper is installed or removed. It runs only when instant detection is enabled.</p>
-        ${state.voiceHelperBusy ? `<p class="voice-helper-feedback">Waiting for Windows approval…</p>` : ""}
+        <p class="voice-helper-consent">${ui("Windows asks for permission once when this helper is installed or removed. It runs only when instant detection is enabled.")}</p>
+        ${state.voiceHelperBusy ? `<p class="voice-helper-feedback">${ui("Waiting for Windows approval…")}</p>` : ""}
         <div class="voice-helper-actions">${helperAction}</div>
       </div>
     `;
@@ -1116,8 +1324,8 @@ function currentWidgetSettingsFields() {
   if (id === "steam-download") {
     return `
       <div class="setting-row">
-        <div><strong>Steam Source</strong><p>Reads local Steam manifests and content logs from the installed Steam client.</p></div>
-        <span class="status-chip">Automatic</span>
+        <div><strong>${ui("Steam Source")}</strong><p>${ui("Reads local Steam manifests and content logs from the installed Steam client.")}</p></div>
+        <span class="status-chip">${ui("Automatic")}</span>
       </div>
     `;
   }
@@ -1134,13 +1342,13 @@ function communityWidgetSettingsFields(manifest) {
   const permissions = permissionEntries(manifest.permissions);
   const fields = (manifest.settings || []).map((setting) => {
     const value = values[setting.key] ?? setting.default;
-    if (setting.type === "boolean") return instanceToggle(setting.key, setting.label || setting.key, setting.description || "Widget setting", Boolean(value));
-    if (setting.type === "number") return instanceNumberSetting(setting.key, setting.label || setting.key, setting.description || "Widget setting", value, setting.minimum ?? 0, setting.maximum ?? 1000000, setting.step ?? 1);
-    if (setting.type === "select" && Array.isArray(setting.options)) return instanceSelectSetting(setting.key, setting.label || setting.key, setting.description || "Widget setting", value, setting.options.map((option) => [option.value, option.label || option.value]));
-    return `<div class="setting-block"><div class="setting-head"><div><strong>${escapeHtml(setting.label || setting.key)}</strong><p>${escapeHtml(setting.description || "Widget setting")}</p></div></div><input class="text-input" type="${setting.type === "secret" ? "password" : "text"}" data-instance-setting="${escapeAttr(setting.key)}" value="${escapeAttr(value ?? "")}" /></div>`;
+    if (setting.type === "boolean") return instanceToggle(setting.key, setting.label || setting.key, setting.description || t("Widget setting"), Boolean(value));
+    if (setting.type === "number") return instanceNumberSetting(setting.key, setting.label || setting.key, setting.description || t("Widget setting"), value, setting.minimum ?? 0, setting.maximum ?? 1000000, setting.step ?? 1);
+    if (setting.type === "select" && Array.isArray(setting.options)) return instanceSelectSetting(setting.key, setting.label || setting.key, setting.description || t("Widget setting"), value, setting.options.map((option) => [option.value, option.label || option.value]));
+    return `<div class="setting-block"><div class="setting-head"><div><strong>${escapeHtml(setting.label || setting.key)}</strong><p>${escapeHtml(setting.description || t("Widget setting"))}</p></div></div><input class="text-input" type="${setting.type === "secret" ? "password" : "text"}" data-instance-setting="${escapeAttr(setting.key)}" value="${escapeAttr(value ?? "")}" /></div>`;
   });
-  fields.unshift(`<div class="setting-row"><div><strong>Trust</strong><p>Local folders are not reviewed by the Taskbar Widgets registry.</p></div><span class="status-chip">Local / Unverified</span></div>`);
-  if (permissions.length) fields.unshift(`<div class="setting-block"><div class="setting-head"><div><strong>Requested permissions</strong><p>${escapeHtml(permissions.map(permissionLabel).join(" · "))}</p></div></div></div>`);
+  fields.unshift(`<div class="setting-row"><div><strong>${ui("Trust")}</strong><p>${ui("Local folders are not reviewed by the Taskbar Widgets registry.")}</p></div><span class="status-chip">${ui("Local / Unverified")}</span></div>`);
+  if (permissions.length) fields.unshift(`<div class="setting-block"><div class="setting-head"><div><strong>${ui("Requested permissions")}</strong><p>${escapeHtml(permissions.map(permissionLabel).join(" · "))}</p></div></div></div>`);
   return fields.join("");
 }
 
@@ -1151,8 +1359,9 @@ function systemWidgetSettingsFields(id) {
   const mode = values.displayMode || defaultMode;
   const fields = [
     instanceRadioSetting("displayMode", "Type", mode, [["bar", "Bar"], ["pie", "Pie"], ["text", "Text"]]),
-    instanceRangeSetting("refreshSeconds", "Refresh Rate", "Sampling interval used by this meter.", Number(values.refreshSeconds ?? 3), 0.1, 10, 0.1, " Seconds"),
   ];
+  if (id !== "system-disk-usage") fields.push(instanceRangeSetting("refreshSeconds", "Refresh Rate", "Sampling interval used by this meter.", Number(values.refreshSeconds ?? 3), 0.1, 10, 0.1, " Seconds"));
+  if (mode === "text") fields.push(instanceToggle("boldText", "Bold text", "Use heavier lettering for taskbar readings.", values.boldText === true));
   if (mode !== "text") fields.push(instanceColorSetting("outlineColor", "Outline", values.outlineColor || (id === "system-memory" ? "systemAccent" : "#FFFFFFFF")));
   if (id === "system-cpu") {
     fields.push(instanceToggle("showIndividualCores", "Show Individual Cores", "Draw one meter for each logical core.", values.showIndividualCores !== false));
@@ -1182,7 +1391,47 @@ function systemWidgetSettingsFields(id) {
   if (id === "system-memory") {
     fields.push(instanceColorSetting("usedColor", "Memory Used", values.usedColor || "systemAccent"));
   }
+  if (id === "system-disk-usage") {
+    fields.push(instanceSelectSetting("drive", "Drive", "Choose a local drive or a mapped network drive.", values.drive || "system", sourceOptions(values.drive, "system", "Windows drive", state.systemSources.drives)));
+    fields.push(instanceColorSetting("usedColor", "Used space", values.usedColor || "systemAccent"));
+  }
   return fields.join("");
+}
+
+function weatherSettingsFields(widget) {
+  const values = widget.settings;
+  return `
+    <div class="setting-block" data-weather-settings="${escapeAttr(widget.id)}">
+      <div data-weather-editor>
+        <label class="weather-city-label">
+          <strong>${ui("City")}</strong>
+          <input class="text-input" data-weather-city value="${escapeAttr(weatherCity(widget))}" />
+        </label>
+        <div class="weather-city-actions">
+          <button class="secondary-action" type="button" data-add-weather>${ui("Add city")}</button>
+          ${weatherInstances().length > 1 ? `<button class="outline-danger" type="button" data-remove-weather>${ui("Remove city")}</button>` : ""}
+        </div>
+      </div>
+      ${weatherCityAddForm()}
+    </div>
+    ${instanceSelectSetting("temperatureUnit", "Temperature Unit", "Display format.", values.temperatureUnit || "C", [["C", "Celsius"], ["F", "Fahrenheit"]])}
+    ${instanceSelectSetting("clockDisplay", "Time and date", "Show or hide the forecast update time.", values.clockDisplay || "24h", [["24h", "24-hour"], ["12h", "12-hour"], ["hidden", "Hidden"]])}
+  `;
+}
+
+function weatherCityAddForm(draft = null) {
+  return `
+    <form data-weather-add-form ${draft === null ? "hidden" : ""} novalidate>
+      <label class="weather-city-label">
+        <strong>${ui("New city")}</strong>
+        <input class="text-input" data-new-weather-city value="${escapeAttr(draft ?? "")}" required />
+      </label>
+      <div class="weather-city-actions">
+        <button class="accent-action" type="submit">${ui("Add city")}</button>
+        <button class="secondary-action" type="button" data-cancel-add-weather>${ui("Cancel")}</button>
+      </div>
+    </form>
+  `;
 }
 
 function sourceOptions(current, fallbackId, fallbackName, source) {
@@ -1190,8 +1439,22 @@ function sourceOptions(current, fallbackId, fallbackName, source) {
   for (const item of source || []) {
     if (!options.some(([id]) => id === item.id)) options.push([item.id, item.name || item.id]);
   }
-  if (current && !options.some(([id]) => id === current)) options.push([current, `${current} (unavailable)`]);
+  if (current && !options.some(([id]) => id === current)) options.push([current, t("{name} (unavailable)", { name: current })]);
   return options;
+}
+
+function updateMessage(update) {
+  const kind = {
+    checking: "Checking for updates...",
+    current: "System is up to date",
+    available: "Update available",
+    downloading: "Downloading update...",
+    ready: "Update installer is ready",
+    installing: "Installer downloaded. Starting setup...",
+    "no-release": "No GitHub release was found.",
+    error: "Update check failed",
+  };
+  return t(Object.hasOwn(kind, update.state) ? kind[update.state] : "Run a check to refresh update status.");
 }
 
 function updatesPage() {
@@ -1199,7 +1462,7 @@ function updatesPage() {
   const busy = isUpdateBusy(update);
   const downloading = update.state === "downloading";
   const installing = update.state === "installing" || updateInstallerLaunchInProgress;
-  const current = update.currentVersion || "0.5.36";
+  const current = update.currentVersion || "0.5.38";
   const latest = update.latestVersion || "Not checked";
   const checked = update.updatedAtUnix ? formatUnixTime(update.updatedAtUnix) : "Not checked";
   const isCurrent = update.state === "current" || (latest !== "Not checked" && latest.replace(/^v/i, "") === current.replace(/\.0$/, ""));
@@ -1208,43 +1471,43 @@ function updatesPage() {
     <div class="updates-status fluent-card">
       <div class="status-orb ${isCurrent ? "ok" : "pending"}"><span class="material-symbols-outlined filled">${isCurrent ? "check_circle" : "new_releases"}</span></div>
       <div>
-        <h3>${isCurrent ? "System is up to date" : update.updateAvailable ? "Update available" : "Release status"}</h3>
-        <p>Checked: ${escapeHtml(checked)}</p>
+        <h3>${ui(isCurrent ? "System is up to date" : update.updateAvailable ? "Update available" : "Release status")}</h3>
+        <p>${ui("Checked: {time}", { time: t(checked) })}</p>
       </div>
     </div>
 
     <div class="updates-layout">
       <section class="fluent-card channel-card">
-        <h3>Update Channel</h3>
+        <h3>${ui("Update Channel")}</h3>
         <div class="segmented">
-          <button class="active" type="button">Stable</button>
-          <button disabled type="button">Dev</button>
+          <button class="active" type="button">${ui("Stable")}</button>
+          <button disabled type="button">${ui("Dev")}</button>
         </div>
-        <p>Currently on <strong>Stable</strong> channel. The Dev channel is not available in this build.</p>
+        <p>${ui("Currently on {channel}. The Dev channel is not available in this build.", { channel: t("Stable") })}</p>
       </section>
 
       <section class="fluent-card update-card">
         <div>
-          <span class="status-chip">${update.updateAvailable ? "Available" : "Stable"}</span>
-          <h3>${escapeHtml(latest)}</h3>
-          <p>Current: ${escapeHtml(current)}</p>
+          <span class="status-chip">${ui(update.updateAvailable ? "Available" : "Stable")}</span>
+          <h3>${ui(latest)}</h3>
+          <p>${ui("Current: {version}", { version: current })}</p>
         </div>
         <div class="update-actions">
           <button class="accent-action" id="check-updates" ${busy ? "disabled" : ""} type="button">
             <span class="material-symbols-outlined">${busy ? "hourglass_top" : "sync"}</span>
-            <span>${downloading ? "Downloading" : busy ? "Checking" : "Check Updates"}</span>
+            <span>${ui(downloading ? "Downloading" : busy ? "Checking" : "Check Updates")}</span>
           </button>
           <button class="secondary-action" id="install-update" ${!update.updateAvailable || busy || installing ? "disabled" : ""} type="button">
             <span class="material-symbols-outlined">${installing ? "hourglass_top" : "system_update_alt"}</span>
-            <span>${installing ? "Starting Setup" : downloading ? "Downloading" : "Install Update"}</span>
+            <span>${ui(installing ? "Starting Setup" : downloading ? "Downloading" : "Install Update")}</span>
           </button>
         </div>
-        <p class="${busy ? "pulse" : ""}">${escapeHtml(update.message || "Run a check to refresh update status.")}</p>
+        <p class="${busy ? "pulse" : ""}" title="${escapeAttr(update.state === "error" ? update.message : "")}">${escapeHtml(updateMessage(update))}</p>
         ${updateProgressMarkup(update)}
       </section>
 
       <section class="fluent-card release-timeline">
-        <h3><span class="material-symbols-outlined">history</span> Release Timeline</h3>
+        <h3><span class="material-symbols-outlined">history</span> ${ui("Release Timeline")}</h3>
         <div class="timeline-list">
           ${releaseTimelineMarkup()}
         </div>
@@ -1263,9 +1526,9 @@ function updateProgressMarkup(update) {
     ? `${formatBytes(update.downloadedBytes || 0)}${update.totalBytes ? ` / ${formatBytes(update.totalBytes)}` : ""}`
     : "Preparing download...";
   return `
-    <div class="download-progress" aria-label="Update download progress">
+    <div class="download-progress" aria-label="${ui("Update download progress")}">
       <div class="download-progress-head">
-        <span>${escapeHtml(sizeText)}</span>
+        <span>${ui(sizeText)}</span>
         <strong>${Number.isFinite(percent) ? `${percent.toFixed(percent % 1 ? 1 : 0)}%` : ""}</strong>
       </div>
       <div class="download-progress-track"><i style="width:${escapeAttr(percent)}%"></i></div>
@@ -1275,14 +1538,14 @@ function updateProgressMarkup(update) {
 
 function releaseTimelineMarkup() {
   if (state.releaseTimelineState === "loading") {
-    return `<div class="timeline-empty pulse">Loading local update status...</div>`;
+    return `<div class="timeline-empty pulse">${ui("Loading local update status...")}</div>`;
   }
   const items = state.releaseTimeline.length ? state.releaseTimeline : fallbackTimeline();
   return items.map((release, index) => `
     <article class="timeline-item ${index === 0 ? "current" : ""}">
       <div class="timeline-dot"></div>
       <div class="timeline-head">
-        <h4>${escapeHtml(release.name || release.tagName)} ${index === 0 ? "<span>(Latest)</span>" : ""}</h4>
+        <h4>${escapeHtml(release.name || release.tagName)} ${index === 0 ? `<span>${ui("(Latest)")}</span>` : ""}</h4>
         <time>${escapeHtml(formatDate(release.publishedAt || release.createdAt))}</time>
       </div>
       <div class="timeline-body">${releaseBodyMarkup(release.body)}</div>
@@ -1291,7 +1554,7 @@ function releaseTimelineMarkup() {
 }
 
 function releaseBodyMarkup(body) {
-  const text = String(body || "Taskbar Widgets release build. Use TaskbarWidgetsSetup-x64.exe for normal Windows installation/update.").trim();
+  const text = String(body || t("Taskbar Widgets release build. Use TaskbarWidgetsSetup-x64.exe for normal Windows installation/update.")).trim();
   const lines = text.split(/\r?\n/).filter(Boolean).slice(0, 4);
   return `<p>${escapeHtml(lines.join(" "))}</p>`;
 }
@@ -1303,7 +1566,7 @@ function fallbackTimeline() {
       tagName: update.latestVersion || "v0.1.5",
       name: update.latestVersion ? `Taskbar Widgets ${update.latestVersion}` : "Taskbar Widgets",
       publishedAt: update.updatedAtUnix ? new Date(update.updatedAtUnix * 1000).toISOString() : new Date().toISOString(),
-      body: update.message || "Use Check for updates to refresh release status.",
+      body: updateMessage(update),
     },
   ];
 }
@@ -1311,7 +1574,7 @@ function fallbackTimeline() {
 function settingToggle(key, label, checked, mode = "setting") {
   return `
     <div class="setting-row">
-      <div><strong>${escapeHtml(label)}</strong><p>${toggleHint(key)}</p></div>
+      <div><strong>${ui(label)}</strong><p>${toggleHint(key)}</p></div>
       <label class="win-toggle">
         <input type="checkbox" data-${mode === "widget" ? "widget-" : ""}setting="${key}" ${checked ? "checked" : ""} />
         <span><i></i></span>
@@ -1323,8 +1586,8 @@ function settingToggle(key, label, checked, mode = "setting") {
 function rangeSetting(key, label, hint, value, min, max, unit = "", mode = "setting") {
   return `
     <div class="setting-block">
-      <div class="setting-head"><div><strong>${escapeHtml(label)}</strong><p>${escapeHtml(hint)}</p></div><span id="${mode}-${key}-value">${value}${unit}</span></div>
-      <input type="range" min="${min}" max="${max}" step="1" data-${mode === "widget" ? "widget-" : ""}setting="${key}" data-unit="${escapeAttr(unit)}" value="${escapeAttr(value)}" />
+      <div class="setting-head"><div><strong>${ui(label)}</strong><p>${ui(hint)}</p></div><span id="${mode}-${key}-value">${value}${ui(unit)}</span></div>
+      <input type="range" min="${min}" max="${max}" step="1" data-${mode === "widget" ? "widget-" : ""}setting="${key}" data-unit="${ui(unit)}" value="${escapeAttr(value)}" />
     </div>
   `;
 }
@@ -1332,7 +1595,7 @@ function rangeSetting(key, label, hint, value, min, max, unit = "", mode = "sett
 function numberSetting(key, label, hint, value, min, max) {
   return `
     <div class="setting-row">
-      <div><strong>${escapeHtml(label)}</strong><p>${escapeHtml(hint)}</p></div>
+      <div><strong>${ui(label)}</strong><p>${ui(hint)}</p></div>
       <input class="compact-input" type="number" min="${min}" max="${max}" data-setting="${key}" value="${escapeAttr(value)}" />
     </div>
   `;
@@ -1341,7 +1604,7 @@ function numberSetting(key, label, hint, value, min, max) {
 function textSetting(key, label, hint, value, placeholder, secret = false) {
   return `
     <div class="setting-block">
-      <div class="setting-head"><div><strong>${escapeHtml(label)}</strong><p>${escapeHtml(hint)}</p></div></div>
+      <div class="setting-head"><div><strong>${ui(label)}</strong><p>${ui(hint)}</p></div></div>
       <input class="text-input" type="${secret ? "password" : "text"}" data-setting="${key}" value="${escapeAttr(value || "")}" placeholder="${escapeAttr(placeholder)}" />
     </div>
   `;
@@ -1350,9 +1613,9 @@ function textSetting(key, label, hint, value, placeholder, secret = false) {
 function selectSetting(key, label, hint, value, options) {
   return `
     <div class="setting-row">
-      <div><strong>${escapeHtml(label)}</strong><p>${escapeHtml(hint)}</p></div>
+      <div><strong>${ui(label)}</strong><p>${ui(hint)}</p></div>
       <select class="compact-input" data-setting="${key}">
-        ${options.map(([id, text]) => `<option value="${escapeAttr(id)}" ${id === value ? "selected" : ""}>${escapeHtml(text)}</option>`).join("")}
+        ${options.map(([id, text]) => `<option value="${escapeAttr(id)}" ${id === value ? "selected" : ""}>${ui(text)}</option>`).join("")}
       </select>
     </div>
   `;
@@ -1361,9 +1624,9 @@ function selectSetting(key, label, hint, value, options) {
 function instanceSelectSetting(key, label, hint, value, options) {
   return `
     <div class="setting-row">
-      <div><strong>${escapeHtml(label)}</strong><p>${escapeHtml(hint)}</p></div>
+      <div><strong>${ui(label)}</strong><p>${ui(hint)}</p></div>
       <select class="compact-input" data-instance-setting="${escapeAttr(key)}">
-        ${options.map(([id, text]) => `<option value="${escapeAttr(id)}" ${String(id) === String(value) ? "selected" : ""}>${escapeHtml(text)}</option>`).join("")}
+        ${options.map(([id, text]) => `<option value="${escapeAttr(id)}" ${String(id) === String(value) ? "selected" : ""}>${ui(text)}</option>`).join("")}
       </select>
     </div>
   `;
@@ -1373,28 +1636,28 @@ function instanceColorSetting(key, label, value) {
   const color = /^#[0-9a-f]{6}$/i.test(String(value || "")) ? value : /^#[0-9a-f]{8}$/i.test(String(value || "")) ? `#${String(value).slice(3)}` : "#2986cc";
   return `
     <div class="setting-row">
-      <div><strong>${escapeHtml(label)}</strong><p>Hex color or systemAccent.</p></div>
+      <div><strong>${ui(label)}</strong><p>${ui("Hex color or systemAccent.")}</p></div>
       <div class="meter-color-control"><input class="color-input" type="color" data-color-target="${escapeAttr(key)}" value="${escapeAttr(color)}" /><input class="compact-input color-text" data-instance-setting="${escapeAttr(key)}" value="${escapeAttr(value || "systemAccent")}" /></div>
     </div>
   `;
 }
 
 function instanceRadioSetting(key, label, value, options) {
-  return `<div class="setting-block"><div class="setting-head"><div><strong>${escapeHtml(label)}</strong></div></div><div class="meter-type-radios">${options.map(([id, text]) => `<label><input type="radio" name="meter-${escapeAttr(key)}" data-instance-setting="${escapeAttr(key)}" value="${id}" ${id === value ? "checked" : ""}/><span>${text}</span></label>`).join("")}</div></div>`;
+  return `<div class="setting-block"><div class="setting-head"><div><strong>${ui(label)}</strong></div></div><div class="meter-type-radios">${options.map(([id, text]) => `<label><input type="radio" name="meter-${escapeAttr(key)}" data-instance-setting="${escapeAttr(key)}" value="${id}" ${id === value ? "checked" : ""}/><span>${ui(text)}</span></label>`).join("")}</div></div>`;
 }
 
 function instanceRangeSetting(key, label, hint, value, min, max, step, unit) {
-  return `<div class="setting-block"><div class="setting-head"><div><strong>${escapeHtml(label)}</strong><p>${escapeHtml(hint)}</p></div><span id="instance-${key}-value">${Number(value).toFixed(1)}${unit}</span></div><input type="range" min="${min}" max="${max}" step="${step}" data-instance-setting="${key}" data-unit="${escapeAttr(unit)}" value="${escapeAttr(value)}" /></div>`;
+  return `<div class="setting-block"><div class="setting-head"><div><strong>${ui(label)}</strong><p>${ui(hint)}</p></div><span id="instance-${key}-value">${Number(value).toFixed(1)}${ui(unit)}</span></div><input type="range" min="${min}" max="${max}" step="${step}" data-instance-setting="${key}" data-unit="${ui(unit)}" value="${escapeAttr(value)}" /></div>`;
 }
 
 function instanceNumberSetting(key, label, hint, value, min, max, step) {
-  return `<div class="setting-row"><div><strong>${escapeHtml(label)}</strong><p>${escapeHtml(hint)}</p></div><input class="compact-input" type="number" min="${min}" max="${max}" step="${step}" data-instance-setting="${key}" value="${escapeAttr(value)}" /></div>`;
+  return `<div class="setting-row"><div><strong>${ui(label)}</strong><p>${ui(hint)}</p></div><input class="compact-input" type="number" min="${min}" max="${max}" step="${step}" data-instance-setting="${key}" value="${escapeAttr(value)}" /></div>`;
 }
 
 function instanceToggle(key, label, hint, checked) {
   return `
     <div class="setting-row">
-      <div><strong>${escapeHtml(label)}</strong><p>${escapeHtml(hint)}</p></div>
+      <div><strong>${ui(label)}</strong><p>${ui(hint)}</p></div>
       <label class="win-toggle"><input type="checkbox" data-instance-setting="${escapeAttr(key)}" ${checked ? "checked" : ""} /><span><i></i></span></label>
     </div>
   `;
@@ -1418,7 +1681,7 @@ function toggleHint(key) {
     mediaAutoHidePaused: "Temporarily remove the media widget while playback is paused.",
     mediaScrollingEnabled: "Scroll titles that do not fit in the available width.",
   };
-  return hints[key] || "";
+  return ui(hints[key] || "");
 }
 
 function mediaDiagnostics() {
@@ -1432,10 +1695,10 @@ function mediaDiagnostics() {
       ${statusRow("Next control", formatBool(media.canNext))}
       ${statusRow("Audio capture", formatBool(media.visualizerCaptureReady))}
       ${statusRow("Audible signal", formatBool(media.visualizerHasAudio))}
-      ${statusRow("Visualizer sample rate", media.visualizerSampleRate ? `${media.visualizerSampleRate} Hz` : "Not available")}
-      ${statusRow("Visualizer peak", Number.isFinite(Number(media.visualizerPeak)) ? Number(media.visualizerPeak).toFixed(3) : "Not available")}
-      ${statusRow("Metadata source", media.metadataSource || "Not available")}
-      ${statusRow("Source app", media.sourceApp || "Not available")}
+      ${statusRow("Visualizer sample rate", media.visualizerSampleRate ? `${media.visualizerSampleRate} Hz` : t("Not available"))}
+      ${statusRow("Visualizer peak", Number.isFinite(Number(media.visualizerPeak)) ? Number(media.visualizerPeak).toFixed(3) : t("Not available"))}
+      ${statusRow("Metadata source", media.metadataSource || t("Not available"))}
+      ${statusRow("Source app", media.sourceApp || t("Not available"))}
       ${media.error ? statusRow("Error", media.error) : ""}
     </div>
   `;
@@ -1444,15 +1707,15 @@ function mediaDiagnostics() {
 function actionFooter() {
   return `
     <footer class="action-footer">
-      <button class="accent-action" id="save-settings" type="button"><span class="material-symbols-outlined">save</span><span>Save Changes</span></button>
-      <button class="secondary-action" id="open-packs" type="button"><span class="material-symbols-outlined">folder_open</span><span>Design Packs</span></button>
+      <button class="accent-action" id="save-settings" type="button"><span class="material-symbols-outlined">save</span><span>${ui("Save Changes")}</span></button>
+      <button class="secondary-action" id="open-packs" type="button"><span class="material-symbols-outlined">folder_open</span><span>${ui("Design Packs")}</span></button>
       ${inlineStatus()}
     </footer>
   `;
 }
 
 function inlineStatus() {
-  return `<p id="inline-status" class="inline-status">${escapeHtml(state.status)}</p>`;
+  return `<p id="inline-status" class="inline-status">${state.status ? ui(state.status.message, state.status.values) : ""}</p>`;
 }
 
 function renderFloatingTaskbar() {
@@ -1503,13 +1766,13 @@ async function openWidgetInstall(source, advertisedPermissions = null) {
 function installPermissionCard(request) {
   const info = permissionInfo(request);
   const optionalControl = request.optional
-    ? `<label class="permission-optional-toggle"><input type="checkbox" data-optional-permission="${escapeAttr(request.id)}" ${state.installOptionalGrants.includes(request.id) ? "checked" : ""}/><span>Bu isteğe bağlı izne izin ver</span></label>`
-    : `<span class="permission-required-badge">Gerekli</span>`;
+    ? `<label class="permission-optional-toggle"><input type="checkbox" data-optional-permission="${escapeAttr(request.id)}" ${state.installOptionalGrants.includes(request.id) ? "checked" : ""}/><span>${ui("Allow this optional permission")}</span></label>`
+    : `<span class="permission-required-badge">${ui("Required")}</span>`;
   return `<li class="permission-card permission-risk-${escapeAttr(info.risk)}">
-    <div class="permission-card-head"><strong>${escapeHtml(info.title)}</strong><span>${escapeHtml(info.risk === "critical" ? "Kritik" : info.risk === "high" ? "Yüksek risk" : info.risk === "medium" ? "Orta risk" : "Düşük risk")}</span></div>
+    <div class="permission-card-head"><strong>${escapeHtml(info.title)}</strong><span>${ui(info.risk === "critical" ? "Critical" : info.risk === "high" ? "High risk" : info.risk === "medium" ? "Medium risk" : "Low risk")}</span></div>
     <p>${escapeHtml(info.description)}</p>
-    ${info.scope ? `<div class="permission-scope"><span>Kapsam</span><code>${escapeHtml(info.scope)}</code></div>` : ""}
-    ${request.reason ? `<div class="permission-reason"><span>Geliştiricinin nedeni</span><p>${escapeHtml(request.reason)}</p></div>` : ""}
+    ${info.scope ? `<div class="permission-scope"><span>${ui("Scope")}</span><code>${escapeHtml(info.scope)}</code></div>` : ""}
+    ${request.reason ? `<div class="permission-reason"><span>${ui("Developer's reason")}</span><p>${escapeHtml(request.reason)}</p></div>` : ""}
     ${optionalControl}
   </li>`;
 }
@@ -1526,48 +1789,48 @@ function renderInstallModal() {
     document.body.appendChild(root);
   }
   if (state.installPreview?.loading) {
-    root.innerHTML = `<div class="modal-backdrop"></div><section class="widget-modal install-modal fluent-card" role="dialog" aria-modal="true"><div class="install-loading"><span class="material-symbols-outlined">sync</span><strong>Inspecting widget package…</strong><p>Checking package paths, manifest, author and requested permissions.</p></div></section>`;
+    root.innerHTML = `<div class="modal-backdrop"></div><section class="widget-modal install-modal fluent-card" role="dialog" aria-modal="true"><div class="install-loading"><span class="material-symbols-outlined">sync</span><strong>${ui("Inspecting widget package…")}</strong><p>${ui("Checking package paths, manifest, author and requested permissions.")}</p></div></section>`;
     localizeIcons();
     return;
   }
   if (state.installError) {
-    root.innerHTML = `<div class="modal-backdrop" data-close-install></div><section class="widget-modal install-modal fluent-card" role="dialog" aria-modal="true"><header class="modal-head"><div><h3>Widget cannot be installed</h3><p>The package did not pass pre-install validation.</p></div><button class="icon-button" data-close-install type="button"><span class="material-symbols-outlined">close</span></button></header><div class="install-error"><span class="material-symbols-outlined">warning</span><p>${escapeHtml(state.installError)}</p></div><footer class="modal-actions"><button class="secondary-action" data-close-install type="button">Close</button></footer></section>`;
+    root.innerHTML = `<div class="modal-backdrop" data-close-install></div><section class="widget-modal install-modal fluent-card" role="dialog" aria-modal="true"><header class="modal-head"><div><h3>${ui("Widget cannot be installed")}</h3><p>${ui("The package did not pass pre-install validation.")}</p></div><button class="icon-button" data-close-install type="button"><span class="material-symbols-outlined">close</span></button></header><div class="install-error"><span class="material-symbols-outlined">warning</span><p>${escapeHtml(state.installError)}</p></div><footer class="modal-actions"><button class="secondary-action" data-close-install type="button">${ui("Close")}</button></footer></section>`;
     bindInstallModal();
     localizeIcons();
     return;
   }
   const preview = state.installPreview;
   const permissions = permissionEntries(preview.permissions);
-  const operation = preview.isUpdate ? "Update" : "Install";
+  const title = ui(preview.isUpdate ? "Update {name}" : "Install {name}", { name: preview.displayName });
   const blockedExisting = preview.alreadyInstalled && !preview.isUpdate;
   root.innerHTML = `
     <div class="modal-backdrop" data-close-install></div>
-    <section class="widget-modal install-modal fluent-card" role="dialog" aria-modal="true" aria-label="${operation} ${escapeAttr(preview.displayName)}">
+    <section class="widget-modal install-modal fluent-card" role="dialog" aria-modal="true" aria-label="${title}">
       <header class="modal-head">
-        <div class="widget-title-block"><div class="widget-icon"><span class="material-symbols-outlined">extension</span></div><div><h3>${operation} ${escapeHtml(preview.displayName)}</h3><p>${escapeHtml(preview.id)} · ${preview.isUpdate ? `v${escapeHtml(preview.installedVersion)} → ` : ""}v${escapeHtml(preview.version)}</p></div></div>
+        <div class="widget-title-block"><div class="widget-icon"><span class="material-symbols-outlined">extension</span></div><div><h3>${title}</h3><p>${escapeHtml(preview.id)} · ${preview.isUpdate ? `v${escapeHtml(preview.installedVersion)} → ` : ""}v${escapeHtml(preview.version)}</p></div></div>
         <button class="icon-button" data-close-install type="button"><span class="material-symbols-outlined">close</span></button>
       </header>
       <div class="install-scroll">
         <div class="install-summary">
           <p>${escapeHtml(preview.description)}</p>
-          <div class="install-meta"><span>Author</span><strong>${escapeHtml(preview.authorName)}</strong><span>Provider</span><strong>${escapeHtml(preview.providerType)}</strong><span>Renderer</span><strong>${preview.rendererType === "web" ? "Legacy WebView2 UI" : preview.rendererType === "native" ? "Native XAML UI" : "Native DSL"}</strong><span>Çalışma seviyesi</span><strong>${preview.runAs === "administrator" ? "Administrator (UAC)" : "Windows kullanıcısı"}</strong><span>SHA-256</span><code>${escapeHtml(preview.packageSha256)}</code></div>
+          <div class="install-meta"><span>${ui("Provider")}</span><strong>${ui(preview.providerType)}</strong><span>${ui("Renderer")}</span><strong>${ui(preview.rendererType === "web" ? "Legacy WebView2 UI" : preview.rendererType === "native" ? "Native XAML UI" : "Native DSL")}</strong><span>${ui("Run level")}</span><strong>${ui(preview.runAs === "administrator" ? "Administrator (UAC)" : "Windows user")}</strong><span>SHA-256</span><code>${escapeHtml(preview.packageSha256)}</code></div>
         </div>
         <div class="install-warning-stack">
-          ${preview.rendererType === "web" ? `<div class="install-warning"><strong>Legacy web UI</strong><span>HTML, CSS ve JavaScript ayrı RenderHost içinde çalışır ve daha fazla kaynak kullanabilir.</span></div>` : ""}
-          ${preview.providerType === "process" ? `<div class="install-warning install-warning-critical"><strong>Full-access process</strong><span>Bu paket ayrı bir executable veya script çalıştırır. Tam erişim kapsamı aşağıdaki kritik izinlerde açıklanır.</span></div>` : ""}
-          ${preview.rendererChanged ? `<div class="install-warning"><strong>Renderer changed</strong><span>Bu güncelleme çalışma yüzeyini değiştiriyor ve yeniden onay gerektiriyor.</span></div>` : ""}
+          ${preview.rendererType === "web" ? `<div class="install-warning"><strong>${ui("Legacy web UI")}</strong><span>${ui("HTML, CSS and JavaScript run in a separate RenderHost process and may use more resources.")}</span></div>` : ""}
+          ${preview.providerType === "process" ? `<div class="install-warning install-warning-critical"><strong>${ui("Full-access process")}</strong><span>${ui("This package runs a separate executable or script. See the critical permissions below for the scope of full access.")}</span></div>` : ""}
+          ${preview.rendererChanged ? `<div class="install-warning"><strong>${ui("Renderer changed")}</strong><span>${ui("This update changes the rendering environment and requires a new approval.")}</span></div>` : ""}
         </div>
-        ${preview.executableFiles?.length ? `<div class="install-executables"><strong>Çalıştırılabilir içerik</strong><ul>${preview.executableFiles.map((file) => `<li><code>${escapeHtml(file)}</code></li>`).join("")}</ul></div>` : ""}
+        ${preview.executableFiles?.length ? `<div class="install-executables"><strong>${ui("Executable content")}</strong><ul>${preview.executableFiles.map((file) => `<li><code>${escapeHtml(file)}</code></li>`).join("")}</ul></div>` : ""}
         <div class="permission-review">
-          <div><span class="material-symbols-outlined">shield</span><div><h4>İstenen izinler</h4><p>Kurulumdan önce bu sürümün erişebileceği alanları inceleyin.</p></div></div>
-          ${permissions.length ? `<ul class="permission-card-list">${permissions.map(installPermissionCard).join("")}</ul>` : `<p class="permission-none">Bu widget ek izin istemiyor.</p>`}
+          <div><span class="material-symbols-outlined">shield</span><div><h4>${ui("Requested permissions")}</h4><p>${ui("Review what this version can access before installing it.")}</p></div></div>
+          ${permissions.length ? `<ul class="permission-card-list">${permissions.map(installPermissionCard).join("")}</ul>` : `<p class="permission-none">${ui("This widget does not request additional permissions.")}</p>`}
         </div>
-        <label class="install-enable"><input id="enable-installed-widget" type="checkbox" ${state.installEnable ? "checked" : ""}/><span>${preview.isUpdate ? "Güncellemeden sonra etkin tut" : "Kurulumdan sonra etkinleştir"}</span></label>
-        ${blockedExisting ? `<div class="install-warning">Version ${escapeHtml(preview.installedVersion || "unknown")} is already installed. Updates must have a higher version number.</div>` : ""}
+        <label class="install-enable"><input id="enable-installed-widget" type="checkbox" ${state.installEnable ? "checked" : ""}/><span>${ui(preview.isUpdate ? "Keep enabled after updating" : "Enable after installing")}</span></label>
+        ${blockedExisting ? `<div class="install-warning">${ui("Version {version} is already installed. Updates must have a higher version number.", { version: preview.installedVersion || t("Unknown") })}</div>` : ""}
       </div>
       <footer class="modal-actions">
-        <button class="secondary-action" data-close-install type="button">Vazgeç</button>
-        <button class="accent-action" id="confirm-widget-install" type="button" ${blockedExisting ? "disabled" : ""}><span class="material-symbols-outlined">${preview.isUpdate ? "sync" : "download"}</span><span>Onayla ve ${preview.isUpdate ? "güncelle" : "kur"}</span></button>
+        <button class="secondary-action" data-close-install type="button">${ui("Cancel")}</button>
+        <button class="accent-action" id="confirm-widget-install" type="button" ${blockedExisting ? "disabled" : ""}><span class="material-symbols-outlined">${preview.isUpdate ? "sync" : "download"}</span><span>${ui(preview.isUpdate ? "Approve and update" : "Approve and install")}</span></button>
       </footer>
     </section>`;
   bindInstallModal();
@@ -1620,7 +1883,7 @@ function bindInstallModal() {
         runtimeUnloaded = false;
       }
       closeInstallModal();
-      setStatus(`${id} ${preview?.isUpdate ? "updated" : "installed"}; validating…`);
+      setStatus(preview?.isUpdate ? "{id} updated. Validating…" : "{id} installed. Validating…", { id });
       setTimeout(async () => {
         try {
           const loaded = await invoke("load_state");
@@ -1634,8 +1897,12 @@ function bindInstallModal() {
           setDirty(true);
           await saveSettings();
           render();
-          setStatus(`${id} ${preview?.isUpdate ? `updated to ${preview.version}` : `installed${installed.enabled ? " and enabled" : ""}`}`);
-        } catch (error) { setStatus(`Installed, but catalog refresh failed: ${error}`); }
+          if (preview?.isUpdate) {
+            setStatus("{id} updated to {version}", { id, version: preview.version });
+          } else {
+            setStatus(installed.enabled ? "{id} installed and enabled" : "{id} installed", { id });
+          }
+        } catch (error) { setStatus("Installed, but catalog refresh failed: {error}", { error }); }
       }, 1200);
     } catch (error) {
       if (runtimeUnloaded) {
@@ -1651,42 +1918,47 @@ function bindInstallModal() {
 function widgetSettingsModal(id) {
   const catalog = widgetById(id);
   const widget = widgetState(id);
+  const weather = catalog.id === weatherDesign;
+  const name = widgetEntryName(catalog, weather ? widget : undefined);
   const wasActive = state.settings.activeDesign;
-  state.settings.activeDesign = catalog.id;
+  const previousWeather = state.selectedWeatherId;
+  selectWidget(id);
   const fields = currentWidgetSettingsFields();
   state.settings.activeDesign = wasActive;
+  state.selectedWeatherId = previousWeather;
   return `
     <div class="modal-backdrop" data-close-modal></div>
-    <section class="widget-modal fluent-card" style="--accent:${catalog.accent}" role="dialog" aria-modal="true" aria-label="${escapeAttr(catalog.title)} settings">
+    <section class="widget-modal fluent-card" style="--accent:${catalog.accent}" role="dialog" aria-modal="true" aria-label="${ui("{name} settings", { name })}">
       <header class="modal-head">
         <div class="widget-title-block">
           <div class="widget-icon"><span class="material-symbols-outlined filled">${catalog.icon}</span></div>
           <div>
-            <h3>${escapeHtml(catalog.title)}</h3>
-            <p>${escapeHtml(catalog.category)} widget settings</p>
+            <h3 ${weather ? "data-weather-title" : ""}>${escapeHtml(name)}</h3>
+            <p>${ui("{category} widget settings", { category: t(catalog.category) })}</p>
           </div>
         </div>
-        <button class="icon-button" data-close-modal type="button" aria-label="Close">
+        <button class="icon-button" data-close-modal type="button" aria-label="${ui("Close")}">
           <span class="material-symbols-outlined">close</span>
         </button>
       </header>
 
       <div class="modal-settings">
+        ${weather ? fields : ""}
         ${settingToggle("enabled", "Enable Widget", widget.enabled, "widget")}
         ${rangeSetting("positionPct", "Taskbar Position", "0% is taskbar left, 100% is before the system tray", widget.positionPct ?? 100, 0, 100, "%", "widget")}
         ${rangeSetting("moveX", "Move X", "Fine tune horizontal offset in pixels.", widget.moveX ?? 0, -640, 640, "px", "widget")}
-        ${fields}
+        ${weather ? "" : fields}
       </div>
 
       <footer class="modal-actions">
-        ${catalog.supportsMultipleInstances ? `<button class="secondary-action" data-duplicate-widget="${catalog.id}" type="button"><span class="material-symbols-outlined">add</span><span>Duplicate</span></button>` : ""}
-        <button class="secondary-action" data-open-full-settings="${catalog.id}" type="button">
+        ${catalog.supportsMultipleInstances ? `<button class="secondary-action" data-duplicate-widget="${catalog.id}" type="button"><span class="material-symbols-outlined">add</span><span>${ui("Duplicate")}</span></button>` : ""}
+        <button class="secondary-action" data-open-full-settings="${escapeAttr(widget.id)}" type="button">
           <span class="material-symbols-outlined">tune</span>
-          <span>Full Settings</span>
+          <span>${ui("Full Settings")}</span>
         </button>
         <button class="accent-action" id="save-widget-modal" type="button">
           <span class="material-symbols-outlined">save</span>
-          <span>Save</span>
+          <span>${ui("Save")}</span>
         </button>
       </footer>
     </section>
@@ -1697,17 +1969,17 @@ function runtimeControlPanel() {
   return `
     <section class="runtime-control-card">
       <div>
-        <strong>Explorer Integration</strong>
-        <p>Load injects TaskbarWidgets widgets into explorer.exe. Unload removes every TaskbarWidgets hook from explorer.exe and stops the loader.</p>
+        <strong>${ui("Explorer Integration")}</strong>
+        <p>${ui("Load injects TaskbarWidgets widgets into explorer.exe. Unload removes every TaskbarWidgets hook from explorer.exe and stops the loader.")}</p>
       </div>
       <div class="runtime-actions">
         <button class="secondary-action" data-runtime-action="unload" type="button">
           <span class="material-symbols-outlined">eject</span>
-          <span>Unload</span>
+          <span>${ui("Unload")}</span>
         </button>
         <button class="accent-action" data-runtime-action="load" type="button">
           <span class="material-symbols-outlined">play_arrow</span>
-          <span>Load</span>
+          <span>${ui("Load")}</span>
         </button>
       </div>
       <p id="runtime-control-status"></p>
@@ -1716,10 +1988,19 @@ function runtimeControlPanel() {
 }
 
 function statusRow(label, value) {
-  return `<div class="status-row"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`;
+  return `<div class="status-row"><span>${ui(label)}</span><strong>${escapeHtml(value)}</strong></div>`;
 }
 
 function bindLibraryPage() {
+  const weatherTools = document.querySelector("[data-library-weather-tools]");
+  if (weatherTools) {
+    bindWeatherAdd(weatherTools, widgetState(weatherDesign), (id) => {
+      state.search = "";
+      selectWidget(id);
+      render();
+      document.querySelector(`[data-open-widget="${id}"]`)?.focus();
+    });
+  }
   document.getElementById("widget-search")?.addEventListener("input", (event) => {
     state.search = event.target.value;
     render();
@@ -1728,11 +2009,12 @@ function bindLibraryPage() {
     setStatus("Checking community widget updates…");
     await loadRemoteLibrary(true);
     if (state.remoteLibraryState === "error") {
-      setStatus(`Update check failed: ${state.remoteLibraryError}`);
+      setStatus("Update check failed: {error}", { error: state.remoteLibraryError });
       return;
     }
     const count = widgetCatalog.filter((widget) => remoteUpdateFor(widget.id)).length;
-    setStatus(count ? `${count} community widget update${count === 1 ? "" : "s"} available` : "Community widgets are up to date");
+    const message = count === 1 ? "1 community widget update available" : "{count} community widget updates available";
+    setStatus(count ? message : "Community widgets are up to date", { count });
   });
   document.querySelectorAll("[data-update-community]").forEach((button) => {
     button.addEventListener("click", (event) => {
@@ -1765,7 +2047,7 @@ function bindWidgetButtons() {
         const requested = permissionEntries(manifest.permissions);
         if (requested.length) {
           const details = requested.map(permissionLabel).join("\n");
-          if (!window.confirm(`This local/unverified widget requests:\n\n${details}\n\nEnable and approve these permissions?`)) {
+          if (!window.confirm(t("This local or unverified widget requests:\n\n{details}\n\nEnable and approve these permissions?", { details }))) {
             control.checked = false;
             return;
           }
@@ -1778,7 +2060,7 @@ function bindWidgetButtons() {
         }
       }
       widget.enabled = !widget.enabled;
-      state.settings.activeDesign = id;
+      selectWidget(id);
       setDirty(true);
       scheduleAutosave();
       render();
@@ -1887,14 +2169,14 @@ function reorderRotation(fromId, toId) {
 }
 
 function openWidgetModal(id) {
-  state.modalWidgetId = widgetById(id).id;
-  state.settings.activeDesign = state.modalWidgetId;
+  selectWidget(id);
+  state.modalWidgetId = widgetState(id).id;
   render();
 }
 
 function closeWidgetModal() {
   state.modalWidgetId = "";
-  renderWidgetModal();
+  render();
 }
 
 function bindWidgetModal() {
@@ -1910,7 +2192,7 @@ function bindWidgetModal() {
       order: state.settings.widgets.length,
       settings: { ...(source.settings || {}) },
     });
-    setDirty(true); scheduleAutosave(); setStatus(`Created ${instanceId}`); render();
+    setDirty(true); scheduleAutosave(); setStatus("Created {instanceId}", { instanceId }); render();
   });
   bindInputs(document.getElementById("widget-modal-root"), state.modalWidgetId);
   bindSystemMeterTabs();
@@ -1920,7 +2202,7 @@ function bindWidgetModal() {
   bindRuntimeControls();
   bindDiscordVoiceHelper(document.getElementById("widget-modal-root"));
   document.querySelector("[data-open-full-settings]")?.addEventListener("click", (event) => {
-    state.settings.activeDesign = event.currentTarget.dataset.openFullSettings;
+    selectWidget(event.currentTarget.dataset.openFullSettings);
     state.modalWidgetId = "";
     state.page = "settings";
     render();
@@ -1928,7 +2210,6 @@ function bindWidgetModal() {
   document.getElementById("save-widget-modal")?.addEventListener("click", async () => {
     await saveSettings();
     closeWidgetModal();
-    render();
   });
 }
 
@@ -1937,22 +2218,18 @@ async function runRuntimeAction(action) {
   const buttons = document.querySelectorAll("[data-runtime-action]");
   const label = action === "unload" ? "Unloading from explorer.exe..." : "Loading into explorer.exe...";
   buttons.forEach((button) => { button.disabled = true; });
-  if (status) status.textContent = label;
+  if (status) status.textContent = t(label);
   try {
     const loaded = await invoke("control_runtime", { action });
     state.settings = mergeSettings(loaded.settings || state.settings);
     state.updateStatus = loaded.updateStatus || state.updateStatus;
     state.mediaStatus = loaded.mediaStatus || state.mediaStatus;
     setStatus(action === "unload" ? "Explorer hooks unloaded" : "Explorer hooks loaded");
-    if (status) status.textContent = action === "unload"
-      ? "Unloaded from explorer.exe"
-      : "Loaded into explorer.exe";
+    if (status) status.textContent = t(action === "unload" ? "Unloaded from explorer.exe" : "Loaded into explorer.exe");
   } catch (error) {
-    const message = action === "unload"
-      ? `Unload failed: ${error}`
-      : `Load failed: ${error}`;
-    setStatus(message);
-    if (status) status.textContent = message;
+    const message = action === "unload" ? "Unload failed: {error}" : "Load failed: {error}";
+    setStatus(message, { error });
+    if (status) status.textContent = t(message, { error });
   } finally {
     buttons.forEach((button) => { button.disabled = false; });
   }
@@ -1964,8 +2241,15 @@ function bindSettingsPage() {
   bindSystemMeterTabs();
   bindRuntimeControls();
   bindDiscordVoiceHelper(document.getElementById("page"));
+  bindTaskbarFolders();
+  document.getElementById("reporting-settings")?.addEventListener("click", openTelemetryConsent);
+  document.getElementById("settings-language").addEventListener("change", (event) => {
+    setLanguage(event.currentTarget.value);
+    render();
+    document.getElementById("settings-language").focus();
+  });
   document.getElementById("active-widget-select")?.addEventListener("change", (event) => {
-    state.settings.activeDesign = event.target.value;
+    selectWidget(event.target.value);
     render();
   });
   document.getElementById("save-settings")?.addEventListener("click", () => saveSettings());
@@ -1974,7 +2258,7 @@ function bindSettingsPage() {
       await invoke("open_widget_libraries");
       setStatus("WidgetLibraries opened");
     } catch (error) {
-      setStatus(`Open failed: ${error}`);
+      setStatus("Open failed: {error}", { error });
     }
   });
   document.getElementById("reset-settings")?.addEventListener("click", async () => {
@@ -1984,12 +2268,40 @@ function bindSettingsPage() {
       state.updateStatus = loaded.updateStatus || {};
       state.mediaStatus = loaded.mediaStatus || {};
       state.voiceHelperInstalled = Boolean(loaded.voiceHelperInstalled);
+      state.taskbarFolders = loaded.taskbarFolders || state.taskbarFolders;
       setDirty(false);
       setStatus("Settings reloaded");
       render();
     } catch (error) {
-      setStatus(`Reset failed: ${error}`);
+      setStatus("Reset failed: {error}", { error });
     }
+  });
+}
+
+function bindTaskbarFolders() {
+  document.getElementById("taskbar-folders-enabled")?.addEventListener("change", async (event) => {
+    const input = event.currentTarget;
+    input.disabled = true;
+    try {
+      const loaded = await invoke("set_taskbar_folders_enabled", { enabled: input.checked });
+      state.taskbarFolders = loaded.taskbarFolders || state.taskbarFolders;
+      setStatus(input.checked ? "Taskbar Folders enabled" : "Native taskbar icons restored");
+    } catch (error) {
+      input.checked = !input.checked;
+      setStatus("Taskbar Folders update failed: {error}", { error });
+    }
+    render();
+  });
+  document.getElementById("clear-taskbar-folders")?.addEventListener("click", async (event) => {
+    event.currentTarget.disabled = true;
+    try {
+      const loaded = await invoke("clear_taskbar_folders");
+      state.taskbarFolders = loaded.taskbarFolders || state.taskbarFolders;
+      setStatus("Taskbar folders cleared; native icons restored");
+    } catch (error) {
+      setStatus("Taskbar folder restore failed: {error}", { error });
+    }
+    render();
   });
 }
 
@@ -2001,13 +2313,13 @@ function bindDiscordVoiceHelper(root = document) {
     try {
       await invoke("install_voice_helper");
       if (!await waitForVoiceHelper(true)) {
-        throw new Error("The helper was not installed. The Windows approval may have been cancelled.");
+        throw new Error(t("The helper was not installed. The Windows approval may have been cancelled."));
       }
       state.settings.discordRealTimeVoiceEnabled = true;
       setDirty(true);
       await saveSettings("Instant speaking detection enabled");
     } catch (error) {
-      setStatus(`Voice helper setup failed: ${error}`);
+      setStatus("Voice helper setup failed: {error}", { error });
     } finally {
       state.voiceHelperBusy = false;
       render();
@@ -2023,11 +2335,11 @@ function bindDiscordVoiceHelper(root = document) {
     try {
       await invoke("uninstall_voice_helper");
       if (!await waitForVoiceHelper(false)) {
-        throw new Error("The helper is still installed. The Windows approval may have been cancelled.");
+        throw new Error(t("The helper is still installed. The Windows approval may have been cancelled."));
       }
       setStatus("Instant speaking helper removed");
     } catch (error) {
-      setStatus(`Voice helper removal failed: ${error}`);
+      setStatus("Voice helper removal failed: {error}", { error });
     } finally {
       state.voiceHelperBusy = false;
       render();
@@ -2040,6 +2352,7 @@ async function waitForVoiceHelper(expected) {
     await new Promise((resolve) => setTimeout(resolve, 500));
     const loaded = await invoke("load_state");
     state.voiceHelperInstalled = Boolean(loaded.voiceHelperInstalled);
+    state.taskbarFolders = loaded.taskbarFolders || state.taskbarFolders;
     if (state.voiceHelperInstalled === expected) return true;
   }
   return false;
@@ -2061,11 +2374,11 @@ function bindUpdatesPage() {
       render();
       const loaded = await invoke("run_loader_command", { arg: "--check-updates" });
       state.updateStatus = loaded.updateStatus || {};
-      setStatus(state.updateStatus.message || "Update check finished");
+      setStatus("Update check finished");
       render();
       loadReleaseTimeline(true);
     } catch (error) {
-      setStatus(`Update check failed: ${error}`);
+      setStatus("Update check failed: {error}", { error });
       await refreshState();
     }
   });
@@ -2090,13 +2403,14 @@ function bindUpdatesPage() {
       state.updateStatus = loaded.updateStatus || state.updateStatus;
       startUpdatePolling();
     } catch (error) {
-      setStatus(`Update install failed: ${error}`);
+      setStatus("Update install failed: {error}", { error });
       await refreshState();
     }
   });
 }
 
 function bindInputs(root = document, instanceDesign = "") {
+  bindWeatherControls(root);
   root?.querySelectorAll("[data-color-target]").forEach((input) => {
     input.addEventListener("input", () => {
       const textInput = document.querySelector(`[data-instance-setting="${input.dataset.colorTarget}"]`);
@@ -2134,7 +2448,7 @@ function bindInputs(root = document, instanceDesign = "") {
         widget[key] = input.value;
       }
       if (key === "positionPct" || key === "moveX") {
-        locallyEditedWidgetPositions.add(widget.design);
+        locallyEditedWidgetPositions.add(widget.id);
       }
       state.settings.enabled = widget.enabled;
       state.settings.widgetMoveX = widget.moveX;
@@ -2162,6 +2476,97 @@ function bindInputs(root = document, instanceDesign = "") {
         if (state.modalWidgetId) renderWidgetModal(); else renderPage();
       }
     });
+  });
+}
+
+function bindWeatherControls(root) {
+  const block = root?.querySelector("[data-weather-settings]");
+  if (!block) return;
+  const widget = widgetState(block.dataset.weatherSettings);
+  const cityInput = block.querySelector("[data-weather-city]");
+
+  cityInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.isComposing) cityInput.blur();
+  });
+  cityInput.addEventListener("change", () => {
+    const city = cityInput.value.trim() || weatherCity(widget);
+    cityInput.value = city;
+    if (city === weatherCity(widget)) return;
+    widget.settings.city = city;
+    const name = widgetEntryName(widgetById(widget.id), widget);
+    const title = root.querySelector("[data-weather-title]");
+    if (title) {
+      title.textContent = name;
+      title.closest('[role="dialog"]').setAttribute("aria-label", t("{name} settings", { name }));
+    }
+    const choices = document.getElementById("active-widget-select");
+    const option = choices && Array.from(choices.options).find(({ value }) => value === widget.id);
+    if (option) option.textContent = name;
+    setDirty(true);
+    scheduleAutosave();
+  });
+  bindWeatherAdd(block, widget, (id) => {
+    selectWidget(id);
+    if (state.modalWidgetId) state.modalWidgetId = id;
+    render();
+  });
+  block.querySelector("[data-remove-weather]")?.addEventListener("click", () => {
+    const replacement = weatherInstances().find((item) => item.id !== widget.id);
+    if (!replacement) return;
+    state.settings.widgets = state.settings.widgets.filter((item) => item.id !== widget.id);
+    setDirty(true);
+    scheduleAutosave();
+    selectWidget(replacement.id);
+    if (state.modalWidgetId) closeWidgetModal();
+    else render();
+  });
+}
+
+function bindWeatherAdd(block, widget, onAdded) {
+  const addButton = block.querySelector("[data-add-weather]");
+  const editor = block.querySelector("[data-weather-editor]");
+  const form = block.querySelector("[data-weather-add-form]");
+  const newCity = form.querySelector("[data-new-weather-city]");
+  const inLibrary = block.hasAttribute("data-library-weather-tools");
+  addButton.addEventListener("click", () => {
+    editor.hidden = true;
+    form.hidden = false;
+    if (inLibrary) state.libraryWeatherDraft = "";
+    newCity.focus();
+  });
+  form.querySelector("[data-cancel-add-weather]").addEventListener("click", () => {
+    form.reset();
+    newCity.setCustomValidity("");
+    form.hidden = true;
+    editor.hidden = false;
+    if (inLibrary) state.libraryWeatherDraft = null;
+    addButton.focus();
+  });
+  newCity.addEventListener("input", () => {
+    newCity.setCustomValidity("");
+    if (inLibrary) state.libraryWeatherDraft = newCity.value;
+  });
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const city = newCity.value.trim();
+    const duplicate = weatherInstances().some((instance) =>
+      weatherCity(instance).localeCompare(city, "en", { sensitivity: "base" }) === 0);
+    if (!city || duplicate) {
+      newCity.setCustomValidity(t(city ? "This city already has a widget." : "Enter a city name."));
+      newCity.reportValidity();
+      return;
+    }
+    const idBase = `${weatherDesign}-${Date.now().toString(36)}`;
+    let id = idBase;
+    for (let suffix = 1; state.settings.widgets.some((item) => item.id === id); suffix += 1) id = `${idBase}-${suffix}`;
+    const instance = { ...widget, id, enabled: true, moveX: 0, positionPct: 100,
+      order: state.settings.widgets.length, settings: { ...widget.settings, city } };
+    instance.positionPct = availableCommunityPosition(instance);
+    state.settings.widgets.push(instance);
+    if (inLibrary) state.libraryWeatherDraft = null;
+    setDirty(true);
+    scheduleAutosave();
+    onAdded(id);
   });
 }
 
@@ -2231,7 +2636,7 @@ async function saveSettings(successMessage = "Settings saved") {
     setDirty(false);
     setStatus(successMessage);
   } catch (error) {
-    setStatus(`Save failed: ${error}`);
+    setStatus("Save failed: {error}", { error });
   }
 }
 
@@ -2274,7 +2679,7 @@ async function autoLaunchDownloadedInstaller() {
       state: "ready",
       message: `Setup could not be started: ${error}`,
     };
-    setStatus(`Setup start failed: ${error}`);
+    setStatus("Setup start failed: {error}", { error });
     render();
   }
 }
@@ -2309,31 +2714,32 @@ function setDirty(value) {
   const pill = document.querySelector(".save-pill");
   if (pill) {
     pill.classList.toggle("dirty", value);
-    pill.innerHTML = `<span class="material-symbols-outlined">${value ? "pending" : "check_circle"}</span>${value ? "Unsaved" : "Saved"}`;
+    pill.innerHTML = `<span class="material-symbols-outlined">${value ? "pending" : "check_circle"}</span>${ui(value ? "Unsaved" : "Saved")}`;
     localizeIcons();
   }
 }
 
-function setStatus(message) {
-  state.status = message || "";
+function setStatus(message, values) {
+  state.status = message ? { message, values } : null;
   const status = document.getElementById("inline-status");
-  if (status) status.textContent = state.status;
+  if (status) status.textContent = message ? t(message, values) : "";
 }
 
 function isWidgetEnabled(id) {
-  return Boolean(state.settings.widgets.find((widget) => widget.design === id)?.enabled);
+  return Boolean((state.settings.widgets.find((widget) => widget.id === id) ||
+    state.settings.widgets.find((widget) => widget.design === id))?.enabled);
 }
 
 function formatBool(value) {
-  if (value === true) return "Yes";
-  if (value === false) return "No";
-  return "Unknown";
+  if (value === true) return t("Yes");
+  if (value === false) return t("No");
+  return t("Unknown");
 }
 
 function formatUnixTime(value) {
   const seconds = Number(value);
-  if (!Number.isFinite(seconds) || seconds <= 0) return "Not checked";
-  return new Date(seconds * 1000).toLocaleString();
+  if (!Number.isFinite(seconds) || seconds <= 0) return t("Not checked");
+  return new Date(seconds * 1000).toLocaleString(getLanguage());
 }
 
 function formatBytes(value) {
@@ -2349,8 +2755,12 @@ function formatBytes(value) {
 }
 
 function formatDate(value) {
-  if (!value) return "Unknown";
-  return new Date(value).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "2-digit" });
+  if (!value) return t("Unknown");
+  return new Date(value).toLocaleDateString(getLanguage(), { year: "numeric", month: "short", day: "2-digit" });
+}
+
+function ui(message, values) {
+  return escapeHtml(t(message, values));
 }
 
 function escapeHtml(value) {
@@ -2364,5 +2774,12 @@ function escapeHtml(value) {
 function escapeAttr(value) {
   return escapeHtml(value).replaceAll("'", "&#39;");
 }
+
+window.addEventListener("error", (event) => {
+  if (event.error) void invoke("report_settings_error", { kind: "ScriptError" }).catch(() => {});
+});
+window.addEventListener("unhandledrejection", () => {
+  void invoke("report_settings_error", { kind: "UnhandledRejection" }).catch(() => {});
+});
 
 boot();

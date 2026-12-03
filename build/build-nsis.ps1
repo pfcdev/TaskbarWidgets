@@ -128,6 +128,8 @@ $RequiredFiles = @(
     "TaskbarWidgets.WidgetHost.exe",
     "MicrosoftEdgeWebview2Setup.exe",
     "twdev.exe",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
     "README-PORTABLE.txt"
 )
 

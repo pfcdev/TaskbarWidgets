@@ -12,7 +12,7 @@
   <a href="https://github.com/pfcdev/TaskbarWidgets/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/pfcdev/TaskbarWidgets?sort=semver&display_name=tag&style=flat-square" /></a>
   <a href="https://github.com/pfcdev/TaskbarWidgets/releases"><img alt="Total release downloads" src="https://img.shields.io/github/downloads/pfcdev/TaskbarWidgets/total?style=flat-square&label=downloads&color=8B5CF6" /></a>
   <img alt="Windows 11 x64" src="https://img.shields.io/badge/Windows%2011-x64-0078D4?style=flat-square&logo=windows11&logoColor=white" />
-  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" /></a>
+  <a href="LICENSE"><img alt="Taskbar Widgets License 1.0" src="https://img.shields.io/badge/license-Taskbar_Widgets_1.0-2563eb?style=flat-square" /></a>
 </p>
 
 <p align="center">
@@ -31,7 +31,7 @@
   <img src="assets/social/taskbar-widgets-v0.5.34-ultrawide-promo-v4-matte.png" alt="Taskbar Widgets collection on Windows 11" />
 </p>
 
-Taskbar Widgets is a free, open-source app for **Windows 11 x64**. It puts useful
+Taskbar Widgets is a free app with public source code for **Windows 11 x64**. It puts useful
 information and controls directly on your taskbar without replacing the Windows
 shell. Choose only the widgets you want, arrange them by dragging, and manage
 everything from one Settings app.
@@ -131,7 +131,7 @@ keeps them away from one another and from taskbar app buttons while dragging.
     <td align="center" width="50%">
       <img src="assets/readme/widget-codex-status.png" alt="Codex Status widget" /><br />
       <strong>Codex Status</strong><br />
-      Active Antigravity/Codex work, quota information and local account controls.
+      Active Codex CLI, VS Code and Antigravity work, quota information and local account controls.
     </td>
     <td align="center" width="50%">
       <img src="assets/readme/widget-gallery/widget-discord-voice.png" alt="Discord Voice widget" /><br />
@@ -233,8 +233,10 @@ art. These examples were captured from live Windows media sessions:
         <li>switch the active account and inspect its quota;</li>
         <li>start the Codex login flow;</li>
         <li>remove an account from Taskbar Widgets;</li>
-        <li>restart the configured IDE with the active profile.</li>
+        <li>optionally auto-start the next primary quota window with one ephemeral, read-only Codex message after reset, or immediately when an unused account reports a continuously rolling full-window reset;</li>
+        <li>reload whichever supported IDEs are running (VS Code and/or Antigravity) with the active profile.</li>
       </ul>
+      <p>Quota-window auto-start is off by default, configured per account from this popup, and attempted at most once per quota window.</p>
       <p><em>Email addresses are intentionally redacted in this screenshot.</em></p>
     </td>
   </tr>
@@ -353,7 +355,10 @@ Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) before openin
 a pull request. Report security issues through [SECURITY.md](SECURITY.md), not in
 a public issue.
 
-Taskbar Widgets is released under the [MIT License](LICENSE).
+Starting with v0.5.38, designated releases use the [Taskbar Widgets License 1.0](LICENSE).
+You can share modified builds through permitted channels if the download is free and the
+matching source code is public. App store distribution requires PFC's prior written permission.
+Earlier MIT releases retain the terms they shipped with. See the [v0.5.36 license](https://github.com/pfcdev/TaskbarWidgets/blob/v0.5.36/LICENSE).
 
 ---
 

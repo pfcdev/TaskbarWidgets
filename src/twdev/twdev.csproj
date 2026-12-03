@@ -6,12 +6,15 @@
     <Nullable>enable</Nullable>
     <AssemblyName>twdev</AssemblyName>
     <RootNamespace>TaskbarWidgets.TwDev</RootNamespace>
-    <Version>0.5.36</Version>
+    <Version>0.5.38</Version>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="..\loader\AppPaths.cs" Link="Loader\AppPaths.cs" />
     <Compile Include="..\loader\Core\WidgetContracts.cs" Link="Loader\Core\WidgetContracts.cs" />
     <Compile Include="..\loader\Core\WidgetConfiguration.cs" Link="Loader\Core\WidgetConfiguration.cs" />
+    <Compile Include="..\loader\Core\AppGroupConfiguration.cs" Link="Loader\Core\AppGroupConfiguration.cs" />
+    <Compile Include="..\loader\Core\AppGroupLaunchResolver.cs" Link="Loader\Core\AppGroupLaunchResolver.cs" />
+    <Compile Include="..\loader\Core\TaskbarFolderContracts.cs" Link="Loader\Core\TaskbarFolderContracts.cs" />
     <Compile Include="..\loader\Core\CommunityWidgetRegistry.cs" Link="Loader\Core\CommunityWidgetRegistry.cs" />
     <Compile Include="..\loader\Core\CommunityPermissions.cs" Link="Loader\Core\CommunityPermissions.cs" />
     <Compile Include="..\loader\Generated\WidgetCatalog.g.cs" Link="Loader\Generated\WidgetCatalog.g.cs" />

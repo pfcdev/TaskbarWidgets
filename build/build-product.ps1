@@ -164,7 +164,13 @@ Get-ChildItem (Join-Path $RepoRoot "widgets") -Filter widget.json -Recurse -File
 Copy-Item -Path (Join-Path $RepoRoot "community-sdk") -Destination (Join-Path $PublishDir "CommunitySDK") -Recurse -Force
 
 $PortableReadme = Join-Path $PublishDir "README-PORTABLE.txt"
-Set-Content $PortableReadme "Run TaskbarWidgets.exe. User data is stored in the Data folder beside the executable." -Encoding UTF8
+Copy-Item -LiteralPath (Join-Path $RepoRoot "LICENSE"), (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.md") -Destination $PublishDir
+Set-Content -LiteralPath $PortableReadme -Encoding UTF8 -Value @(
+    "Run TaskbarWidgets.exe. User data is stored in the Data folder beside the executable."
+    "Version: $Version"
+    "Corresponding source: https://github.com/pfcdev/TaskbarWidgets/tree/v$Version"
+    "See LICENSE and THIRD_PARTY_NOTICES.md for distribution terms."
+)
 
 $ExePath = Join-Path $PublishDir "TaskbarWidgets.exe"
 if (-not (Test-Path $ExePath)) { throw "Loader output missing: $ExePath" }

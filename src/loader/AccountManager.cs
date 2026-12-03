@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -11,17 +10,24 @@ namespace TaskbarWidgets.Loader;
 internal static class AccountManager
 {
     private const string DefaultAccountId = "default";
-    private static readonly string[] AntigravityProcessNames =
-    [
-        "Antigravity",
-        "Antigravity IDE"
-    ];
     private static readonly object SyncRoot = new();
+    private static readonly object AccountMaterializationRoot = new();
     private static long s_changeVersion;
     private static readonly string LocalAppData =
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+    private static readonly string RoamingAppData =
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
     private static readonly string UserProfile =
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    private static readonly IdeTarget[] SupportedIdeTargets =
+    [
+        new("antigravity", "Antigravity",
+            ["Antigravity", "Antigravity IDE"],
+            Path.Combine(RoamingAppData, "Antigravity IDE")),
+        new("vscode", "Visual Studio Code",
+            ["Code"],
+            Path.Combine(RoamingAppData, "Code"))
+    ];
     private static readonly string AppDirectory = AppPaths.DataDirectory;
     private static readonly string AccountsDirectory = Path.Combine(AppDirectory, "Accounts");
     private static readonly string IdeProfilesDirectory = Path.Combine(AppDirectory, "IdeProfiles");
@@ -36,13 +42,11 @@ internal static class AccountManager
         Path.Combine(AppPaths.RuntimeDirectory, "settings-open-request.json");
     private static readonly HashSet<string> SystemWidgetIds = new(StringComparer.OrdinalIgnoreCase)
     {
-        "system-cpu", "system-storage", "system-network", "system-memory"
+        "system-cpu", "system-storage", "system-network", "system-memory", DiskUsageWorker.Id
     };
     private static readonly string RealCodexHome = Path.Combine(UserProfile, ".codex");
     private static readonly string MaterializedAccountPath =
         Path.Combine(AppDirectory, "active-codex-account.txt");
-    private const int SwRestore = 9;
-    private const int SwShow = 5;
 
     public static void Initialize()
     {
@@ -92,7 +96,11 @@ internal static class AccountManager
             return new AccountSnapshot(
                 account.Id,
                 account.Label,
-                codexHome);
+                codexHome,
+                account.AutoStartRateLimitWindow,
+                account.AutoStartScheduledResetAtUnix,
+                account.AutoStartLastAttemptedResetAtUnix,
+                account.AutoStartLastEmptyWindowAttemptAtUnix);
         }
     }
 
@@ -110,7 +118,11 @@ internal static class AccountManager
                     return new AccountSnapshot(
                         account.Id,
                         account.Label,
-                        ResolveCodexHome(account, materializedAccountId));
+                        ResolveCodexHome(account, materializedAccountId),
+                        account.AutoStartRateLimitWindow,
+                        account.AutoStartScheduledResetAtUnix,
+                        account.AutoStartLastAttemptedResetAtUnix,
+                        account.AutoStartLastEmptyWindowAttemptAtUnix);
                 })
                 .ToArray();
         }
@@ -140,6 +152,134 @@ internal static class AccountManager
             account.RateLimitText = rateLimitText;
             WriteSettingsUnlocked(settings);
         }
+    }
+
+    public static void ObserveAutoStartRateLimitWindow(
+        string accountId,
+        long? observedResetAtUnix)
+    {
+        if (observedResetAtUnix is null or <= 0)
+        {
+            return;
+        }
+
+        lock (SyncRoot)
+        {
+            var settings = ReadSettingsUnlocked();
+            var account = settings.Accounts.FirstOrDefault(item =>
+                string.Equals(item.Id, accountId, StringComparison.OrdinalIgnoreCase));
+            if (account is null || !account.AutoStartRateLimitWindow)
+            {
+                return;
+            }
+
+            var selected = CodexRateLimitAutoStartPolicy.SelectSchedule(
+                account.AutoStartScheduledResetAtUnix,
+                account.AutoStartLastAttemptedResetAtUnix,
+                observedResetAtUnix.Value,
+                DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            if (selected == account.AutoStartScheduledResetAtUnix)
+            {
+                return;
+            }
+
+            account.AutoStartScheduledResetAtUnix = selected;
+            WriteSettingsUnlocked(settings);
+        }
+    }
+
+    public static bool TryClaimAutoStartRateLimitWindow(
+        string accountId,
+        long expectedResetAtUnix)
+    {
+        lock (SyncRoot)
+        {
+            var settings = ReadSettingsUnlocked();
+            var account = settings.Accounts.FirstOrDefault(item =>
+                string.Equals(item.Id, accountId, StringComparison.OrdinalIgnoreCase));
+            if (account is null ||
+                !account.AutoStartRateLimitWindow ||
+                expectedResetAtUnix <= 0 ||
+                account.AutoStartScheduledResetAtUnix != expectedResetAtUnix ||
+                account.AutoStartLastAttemptedResetAtUnix >= expectedResetAtUnix)
+            {
+                return false;
+            }
+
+            // Claim before launching Codex. A crash or failed launch must not send
+            // the same synthetic message twice for one quota window.
+            account.AutoStartLastAttemptedResetAtUnix = expectedResetAtUnix;
+            WriteSettingsUnlocked(settings);
+            return true;
+        }
+    }
+
+    public static bool TryClaimAutoStartEmptyWindow(
+        string accountId,
+        long expectedLastAttemptAtUnix,
+        long attemptedAtUnix)
+    {
+        lock (SyncRoot)
+        {
+            var settings = ReadSettingsUnlocked();
+            var account = settings.Accounts.FirstOrDefault(item =>
+                string.Equals(item.Id, accountId, StringComparison.OrdinalIgnoreCase));
+            if (account is null ||
+                !account.AutoStartRateLimitWindow ||
+                attemptedAtUnix <= 0 ||
+                account.AutoStartLastEmptyWindowAttemptAtUnix != expectedLastAttemptAtUnix)
+            {
+                return false;
+            }
+
+            // Claim before launching Codex. The policy applies the full-window
+            // cooldown; this durable timestamp prevents repeated zero-usage sends.
+            account.AutoStartLastEmptyWindowAttemptAtUnix = attemptedAtUnix;
+            WriteSettingsUnlocked(settings);
+            return true;
+        }
+    }
+
+    public static void MarkAutoStartRateLimitWindowSucceeded(
+        string accountId,
+        long resetAtUnix)
+    {
+        lock (SyncRoot)
+        {
+            var settings = ReadSettingsUnlocked();
+            var account = settings.Accounts.FirstOrDefault(item =>
+                string.Equals(item.Id, accountId, StringComparison.OrdinalIgnoreCase));
+            if (account is null || account.AutoStartLastSucceededResetAtUnix >= resetAtUnix)
+            {
+                return;
+            }
+
+            account.AutoStartLastSucceededResetAtUnix = resetAtUnix;
+            WriteSettingsUnlocked(settings);
+        }
+    }
+
+    public static void ReportAutoStartRateLimitWindowResult(
+        string accountId,
+        long resetAtUnix,
+        bool success,
+        string? error)
+    {
+        var result = success ? "completed" : $"failed: {error}";
+        Log($"Codex quota-window auto-start {result}; account={accountId}; resetAt={resetAtUnix}");
+    }
+
+    public static void ReportAutoStartRateLimitWindowOutput(
+        string accountId,
+        long resetAtUnix,
+        string stdout,
+        string stderr)
+    {
+        static string Encode(string value) =>
+            JsonSerializer.Serialize(string.IsNullOrWhiteSpace(value) ? "<empty>" : value);
+
+        Log($"Codex quota-window auto-start output; account={accountId}; " +
+            $"resetAt={resetAtUnix}; stdout={Encode(stdout)}; stderr={Encode(stderr)}");
     }
 
     public static async Task RunCommandWatcherAsync(CancellationToken cancellationToken)
@@ -207,12 +347,15 @@ internal static class AccountManager
             var commandId = node?["commandId"]?.GetValue<string>() ?? "";
             var createdAtUnix = node?["createdAtUnix"]?.GetValue<long?>() ?? 0;
             var command = node?["action"]?.GetValue<string>() ?? "";
+            JsonElement? commandArguments = node?["arguments"] is JsonNode argumentNode
+                ? JsonSerializer.SerializeToElement(argumentNode)
+                : null;
             var envelope = new WidgetCommand(
                 schemaVersion,
                 commandId,
                 node?["widgetId"]?.GetValue<string>(),
                 command,
-                null,
+                commandArguments,
                 createdAtUnix);
             if (!WidgetCommandValidator.IsValid(
                     envelope, DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
@@ -247,11 +390,22 @@ internal static class AccountManager
             }
             else if (string.Equals(command, "restartIde", StringComparison.OrdinalIgnoreCase))
             {
-                RestartAntigravityWithActiveAccount();
+                RestartRunningIdeWithActiveAccount();
+            }
+            else if (string.Equals(command, "toggleAutoStartRateLimitWindow",
+                         StringComparison.OrdinalIgnoreCase))
+            {
+                var accountId = node?["accountId"]?.GetValue<string>();
+                ToggleAutoStartRateLimitWindow(accountId);
             }
             else if (string.Equals(command, "openSettings", StringComparison.OrdinalIgnoreCase))
             {
                 OpenSettingsApp(envelope.WidgetId);
+            }
+            else if (string.Equals(command, "settingsTelemetryError", StringComparison.OrdinalIgnoreCase))
+            {
+                var arguments = node?["arguments"] as JsonObject;
+                TelemetryReporter.Instance.RecordSettingsError(arguments?["kind"]?.GetValue<string>());
             }
             else if (string.Equals(command, "openTaskManager", StringComparison.OrdinalIgnoreCase))
             {
@@ -283,6 +437,93 @@ internal static class AccountManager
                 {
                     Log($"Rejected community action '{action}' for {envelope.WidgetId}.");
                 }
+            }
+            else if (string.Equals(
+                         command,
+                         AppGroupConfiguration.LaunchAction,
+                         StringComparison.OrdinalIgnoreCase))
+            {
+                var configPath = Path.Combine(AppPaths.DataDirectory, "config.json");
+                if (!AppGroupConfiguration.TryReadLaunchItemId(
+                        envelope.Arguments, out var itemId) ||
+                    !AppGroupCommandHandler.TryLaunch(
+                        configPath, envelope.WidgetId, itemId))
+                {
+                    Log($"Invalid App Group launch command ignored: {Path.GetFileName(path)}");
+                }
+            }
+            else if (string.Equals(
+                         command,
+                         AppGroupConfiguration.AddTaskbarItemAction,
+                         StringComparison.OrdinalIgnoreCase))
+            {
+                var configPath = Path.Combine(AppPaths.DataDirectory, "config.json");
+                if (!AppGroupConfiguration.TryReadAddTaskbarItem(
+                        envelope.Arguments, out var item) ||
+                    !AppGroupMembershipCommandHandler.TryAdd(
+                        configPath, envelope.WidgetId, item))
+                {
+                    Log($"Invalid App Group add command ignored: {Path.GetFileName(path)}");
+                }
+            }
+            else if (string.Equals(
+                         command,
+                         AppGroupConfiguration.RemoveTaskbarItemAction,
+                         StringComparison.OrdinalIgnoreCase))
+            {
+                var configPath = Path.Combine(AppPaths.DataDirectory, "config.json");
+                if (!AppGroupConfiguration.TryReadRemoveItemId(
+                        envelope.Arguments, out var itemId) ||
+                    !AppGroupMembershipCommandHandler.TryRemove(
+                        configPath, envelope.WidgetId, itemId))
+                {
+                    Log($"Invalid App Group remove command ignored: {Path.GetFileName(path)}");
+                }
+            }
+            else if (string.Equals(command, TaskbarFolderCommandContract.GroupAction,
+                         StringComparison.OrdinalIgnoreCase))
+            {
+                if (!TaskbarFolderCommandContract.TryReadGroupArgument(
+                        envelope.Arguments, out var argument) ||
+                    !TaskbarFolderService.TryGroup(argument))
+                {
+                    Log($"Invalid taskbar folder group command ignored: {Path.GetFileName(path)}");
+                }
+            }
+            else if (string.Equals(command, TaskbarFolderCommandContract.RemoveAction,
+                         StringComparison.OrdinalIgnoreCase))
+            {
+                if (!TaskbarFolderCommandContract.TryReadMemberArgument(
+                        envelope.Arguments, out var folderId, out var appKey) ||
+                    !TaskbarFolderService.TryRemove(folderId, appKey))
+                {
+                    Log($"Invalid taskbar folder remove command ignored: {Path.GetFileName(path)}");
+                }
+            }
+            else if (string.Equals(command, TaskbarFolderCommandContract.LaunchAction,
+                         StringComparison.OrdinalIgnoreCase))
+            {
+                if (!TaskbarFolderCommandContract.TryReadMemberArgument(
+                        envelope.Arguments, out var folderId, out var appKey) ||
+                    !TaskbarFolderService.TryLaunch(folderId, appKey))
+                {
+                    Log($"Invalid taskbar folder launch command ignored: {Path.GetFileName(path)}");
+                }
+            }
+            else if (string.Equals(command, TaskbarFolderCommandContract.SetEnabledAction,
+                         StringComparison.OrdinalIgnoreCase))
+            {
+                if (!TaskbarFolderCommandContract.TryReadEnabled(envelope.Arguments, out var enabled) ||
+                    !TaskbarFolderService.TrySetEnabled(enabled))
+                {
+                    Log($"Invalid taskbar folder toggle command ignored: {Path.GetFileName(path)}");
+                }
+            }
+            else if (string.Equals(command, TaskbarFolderCommandContract.ClearAction,
+                         StringComparison.OrdinalIgnoreCase) &&
+                     !TaskbarFolderService.TryClear())
+            {
+                Log($"Taskbar folder clear command failed: {Path.GetFileName(path)}");
             }
             else if (string.Equals(command, "moveWidget", StringComparison.OrdinalIgnoreCase))
             {
@@ -415,21 +656,13 @@ internal static class AccountManager
             }
         }
 
-        using Process? runningSettings = FindRunningSettingsApp();
-        if (runningSettings is not null)
-        {
-            Log($"Settings app is already running: {SettingsAppPath}");
-            BringSettingsProcessToFront(runningSettings);
-            return;
-        }
-
-        Process.Start(new ProcessStartInfo
+        using var settings = Process.Start(new ProcessStartInfo
         {
             FileName = SettingsAppPath,
-            WorkingDirectory = AppDirectory,
+            WorkingDirectory = AppPaths.InstallDirectory,
             UseShellExecute = true
         });
-        Log($"Opened settings app: {SettingsAppPath}");
+        Log($"Requested settings window: {SettingsAppPath}");
     }
 
     private static void OpenTaskManager()
@@ -446,61 +679,6 @@ internal static class AccountManager
         catch (Exception ex)
         {
             Log($"Failed to open Task Manager: {ex.Message}");
-        }
-    }
-
-    private static Process? FindRunningSettingsApp()
-    {
-        string expectedPath = Path.GetFullPath(SettingsAppPath);
-        foreach (Process process in Process.GetProcessesByName("TaskbarWidgets.Settings"))
-        {
-            try
-            {
-                string? path = process.MainModule?.FileName;
-                if (!string.IsNullOrWhiteSpace(path) &&
-                    string.Equals(Path.GetFullPath(path), expectedPath,
-                        StringComparison.OrdinalIgnoreCase))
-                {
-                    return process;
-                }
-            }
-            catch
-            {
-                // Some processes can deny module path access. Ignore them.
-            }
-
-            process.Dispose();
-        }
-
-        return null;
-    }
-
-    private static void BringSettingsProcessToFront(Process process)
-    {
-        try
-        {
-            process.Refresh();
-            IntPtr handle = process.MainWindowHandle;
-            if (handle == IntPtr.Zero)
-            {
-                process.WaitForInputIdle(1000);
-                process.Refresh();
-                handle = process.MainWindowHandle;
-            }
-
-            if (handle == IntPtr.Zero)
-            {
-                Log($"Settings app is running but no main window handle was found: pid={process.Id}");
-                return;
-            }
-
-            ShowWindow(handle, IsIconic(handle) ? SwRestore : SwShow);
-            SetForegroundWindow(handle);
-            Log($"Brought settings app to foreground: pid={process.Id}");
-        }
-        catch (Exception ex)
-        {
-            Log($"Failed to bring settings app to foreground: {ex.Message}");
         }
     }
 
@@ -623,19 +801,78 @@ internal static class AccountManager
         Log($"Started login for active Codex account profile: {account.Id}");
     }
 
+    private static void ToggleAutoStartRateLimitWindow(string? requestedAccountId)
+    {
+        string accountId;
+        bool enabled;
+        lock (SyncRoot)
+        {
+            var settings = ReadSettingsUnlocked();
+            accountId = string.IsNullOrWhiteSpace(requestedAccountId)
+                ? settings.ActiveAccountId
+                : requestedAccountId;
+            var account = settings.Accounts.FirstOrDefault(item =>
+                string.Equals(item.Id, accountId, StringComparison.OrdinalIgnoreCase));
+            if (account is null)
+            {
+                Log($"Auto-start toggle ignored, unknown account: {accountId}");
+                return;
+            }
+
+            enabled = !account.AutoStartRateLimitWindow;
+            account.AutoStartRateLimitWindow = enabled;
+            if (!enabled)
+            {
+                account.AutoStartScheduledResetAtUnix = 0;
+                account.AutoStartLastEmptyWindowAttemptAtUnix = 0;
+            }
+            WriteSettingsUnlocked(settings);
+        }
+
+        NotifyChanged();
+        Log($"Codex quota-window auto-start {(enabled ? "enabled" : "disabled")}: {accountId}");
+    }
+
     private static void SwitchAccount(string accountId)
     {
+        AccountSnapshot targetAccount;
+        lock (SyncRoot)
+        {
+            var settings = ReadSettingsUnlocked();
+            var account = settings.Accounts.FirstOrDefault(item =>
+                string.Equals(item.Id, accountId, StringComparison.OrdinalIgnoreCase));
+            if (account is null)
+            {
+                Log($"Switch account ignored, unknown id: {accountId}");
+                return;
+            }
+
+            targetAccount = new AccountSnapshot(
+                account.Id,
+                account.Label,
+                ExpandPath(account.CodexHome));
+        }
+
+        // Do not publish the selection until the shared Codex authentication
+        // file has been replaced successfully. This keeps CLI and IDE clients
+        // aligned with the account shown by the widget.
+        if (!MaterializeCodexAccount(targetAccount))
+        {
+            Log($"Switch account aborted: failed to materialize {accountId}");
+            return;
+        }
+
         lock (SyncRoot)
         {
             var settings = ReadSettingsUnlocked();
             if (settings.Accounts.All(account =>
                     !string.Equals(account.Id, accountId, StringComparison.OrdinalIgnoreCase)))
             {
-                Log($"Switch account ignored, unknown id: {accountId}");
+                Log($"Switch account aborted because the profile disappeared: {accountId}");
                 return;
             }
 
-            settings.ActiveAccountId = accountId;
+            settings.ActiveAccountId = targetAccount.Id;
             WriteSettingsUnlocked(settings);
         }
 
@@ -667,92 +904,74 @@ internal static class AccountManager
         }
     }
 
-    private static void RestartAntigravityWithActiveAccount()
+    private static void RestartRunningIdeWithActiveAccount()
     {
         var activeAccount = GetActiveAccount();
-        var idePath = FindAntigravityExecutable();
-        if (string.IsNullOrWhiteSpace(idePath) || !File.Exists(idePath))
-        {
-            Log("Restart IDE skipped: Antigravity executable was not found");
-            return;
-        }
-
         if (!MaterializeCodexAccount(activeAccount))
         {
             Log($"Restart IDE aborted: failed to materialize Codex account {activeAccount.Id}");
             return;
         }
 
-        if (TryReloadRunningIdeWindow(activeAccount))
+        var windows = GetRunningIdeWindows();
+        if (windows.Count == 0)
         {
+            Log($"Restart IDE skipped: no supported IDE window is running for account {activeAccount.Id}");
             return;
         }
 
-        Log($"Restart IDE skipped: no running Antigravity window to reload for account {activeAccount.Id}");
+        foreach (var target in windows.Select(window => window.Target).DistinctBy(target => target.Id))
+        {
+            EnsureIdeReloadKeybinding(target.DefaultProfilePath);
+        }
+
+        var successes = 0;
+        foreach (var window in windows)
+        {
+            if (SendReloadShortcutToIdeWindow(
+                    window.ProcessId,
+                    activeAccount,
+                    window.Target.DisplayName))
+            {
+                successes++;
+                Log($"Sent {window.Target.DisplayName} reload shortcut for Codex account {activeAccount.Id}: pid={window.ProcessId}; title={window.Title}");
+                Thread.Sleep(600);
+            }
+        }
+
+        Log($"Restart IDE completed for Codex account {activeAccount.Id}: {successes}/{windows.Count} supported window(s) reloaded");
     }
 
-    private static bool TryReloadRunningIdeWindow(AccountSnapshot account)
+    private static IReadOnlyList<RunningIdeWindow> GetRunningIdeWindows()
     {
-        var windowProcess = GetAntigravityProcesses()
-            .FirstOrDefault(process =>
+        var windows = new List<RunningIdeWindow>();
+        var seenProcessIds = new HashSet<int>();
+        foreach (var target in SupportedIdeTargets)
+        foreach (var processName in target.ProcessNames)
+        foreach (var process in Process.GetProcessesByName(processName))
+        {
+            using (process)
             {
                 try
                 {
-                    return !process.HasExited &&
-                           process.MainWindowHandle != IntPtr.Zero &&
-                           Regex.IsMatch(process.MainWindowTitle ?? "",
-                               "Antigravity.*IDE|IDE.*Antigravity",
-                               RegexOptions.IgnoreCase);
+                    if (!process.HasExited &&
+                        process.MainWindowHandle != IntPtr.Zero &&
+                        seenProcessIds.Add(process.Id))
+                    {
+                        windows.Add(new RunningIdeWindow(
+                            target,
+                            process.Id,
+                            process.MainWindowTitle ?? ""));
+                    }
                 }
                 catch
                 {
-                    return false;
+                    // IDE processes can exit while their windows are enumerated.
                 }
-            }) ??
-            GetAntigravityProcesses()
-                .FirstOrDefault(process =>
-                {
-                    try
-                    {
-                        return !process.HasExited &&
-                               process.MainWindowHandle != IntPtr.Zero;
-                    }
-                    catch
-                    {
-                        return false;
-                    }
-                });
-
-        if (windowProcess is null)
-        {
-            return false;
-        }
-
-        var ideProfile = GetIdeProfilePath(account);
-        EnsureAntigravityReloadKeybinding(GetDefaultAntigravityProfilePath());
-        EnsureAntigravityReloadKeybinding(ideProfile);
-
-        try
-        {
-            var pid = windowProcess.Id;
-            var title = windowProcess.MainWindowTitle;
-            windowProcess.Dispose();
-
-            if (!SendReloadShortcutToAntigravityWindow(pid, account))
-            {
-                return false;
             }
+        }
 
-            Log($"Sent Antigravity reload shortcut for Codex account {account.Id}: pid={pid}; title={title}");
-            Thread.Sleep(2500);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Log($"Failed to send Antigravity reload shortcut for account {account.Id}: {ex.Message}");
-            windowProcess.Dispose();
-            return false;
-        }
+        return windows;
     }
 
     private static bool WaitForAntigravityMainWindowsToClose(TimeSpan timeout)
@@ -925,7 +1144,9 @@ internal static class AccountManager
 
     private static IEnumerable<Process> GetAntigravityProcesses()
     {
-        foreach (var processName in AntigravityProcessNames)
+        var antigravity = SupportedIdeTargets.First(target =>
+            string.Equals(target.Id, "antigravity", StringComparison.Ordinal));
+        foreach (var processName in antigravity.ProcessNames)
         {
             foreach (var process in Process.GetProcessesByName(processName))
             {
@@ -971,7 +1192,7 @@ internal static class AccountManager
         var ideProfile = GetIdeProfilePath(account);
         Directory.CreateDirectory(RealCodexHome);
         Directory.CreateDirectory(ideProfile);
-        EnsureAntigravityReloadKeybinding(ideProfile);
+        EnsureIdeReloadKeybinding(ideProfile);
 
         if (LaunchAntigravityWithProfile(idePath, account, ideProfile, "primary") &&
             WaitForAntigravityMainWindowToOpen(idePath, TimeSpan.FromSeconds(20)))
@@ -1110,47 +1331,81 @@ internal static class AccountManager
 
     private static bool MaterializeCodexAccount(AccountSnapshot targetAccount)
     {
-        try
+        lock (AccountMaterializationRoot)
         {
-            var targetStorage = GetStoredCodexHome(targetAccount);
-            Directory.CreateDirectory(targetStorage);
-            Directory.CreateDirectory(RealCodexHome);
-
-            var currentAccountId = ReadMaterializedAccountId();
-            var currentAuth = Path.Combine(RealCodexHome, "auth.json");
-            if (!string.IsNullOrWhiteSpace(currentAccountId))
+            try
             {
-                var currentStorage = GetStoredCodexHome(currentAccountId);
-                var currentStoredAuth = Path.Combine(currentStorage, "auth.json");
-                if (File.Exists(currentAuth))
+                var targetStorage = GetStoredCodexHome(targetAccount);
+                Directory.CreateDirectory(targetStorage);
+                Directory.CreateDirectory(RealCodexHome);
+
+                var currentAccountId = ReadMaterializedAccountId();
+                var currentAuth = Path.Combine(RealCodexHome, "auth.json");
+                if (!string.IsNullOrWhiteSpace(currentAccountId))
                 {
-                    Directory.CreateDirectory(currentStorage);
-                    File.Copy(currentAuth, currentStoredAuth, overwrite: true);
+                    var currentStorage = GetStoredCodexHome(currentAccountId);
+                    var currentStoredAuth = Path.Combine(currentStorage, "auth.json");
+                    if (File.Exists(currentAuth))
+                    {
+                        Directory.CreateDirectory(currentStorage);
+                        CopyFileAtomically(currentAuth, currentStoredAuth);
+                    }
                 }
-            }
 
-            var targetAuth = Path.Combine(targetStorage, "auth.json");
-            if (!File.Exists(targetAuth))
+                var targetAuth = Path.Combine(targetStorage, "auth.json");
+                if (!File.Exists(targetAuth))
+                {
+                    Log($"Codex account auth file is missing: {targetAccount.Id} ({targetAuth})");
+                    return false;
+                }
+
+                CopyFileAtomically(targetAuth, currentAuth);
+                WriteTextAtomically(MaterializedAccountPath, targetAccount.Id);
+
+                RefreshAccountEmails();
+                NotifyChanged();
+                Log($"Codex account auth materialized: {targetAccount.Id} -> {currentAuth}");
+                return true;
+            }
+            catch (Exception ex)
             {
-                Log($"Codex account auth file is missing: {targetAccount.Id} ({targetAuth})");
+                Log($"Failed to materialize Codex account {targetAccount.Id}: {ex.Message}");
                 return false;
             }
-
-            var tempAuth = $"{currentAuth}.tmp";
-            File.Copy(targetAuth, tempAuth, overwrite: true);
-            File.Move(tempAuth, currentAuth, overwrite: true);
-
-            File.WriteAllText(MaterializedAccountPath, targetAccount.Id,
-                Encoding.UTF8);
-            RefreshAccountEmails();
-            NotifyChanged();
-            Log($"Codex account auth materialized: {targetAccount.Id} -> {currentAuth}");
-            return true;
         }
-        catch (Exception ex)
+    }
+
+    private static void CopyFileAtomically(string sourcePath, string destinationPath)
+    {
+        var temporaryPath = $"{destinationPath}.{Guid.NewGuid():N}.tmp";
+        try
         {
-            Log($"Failed to materialize Codex account {targetAccount.Id}: {ex.Message}");
-            return false;
+            File.Copy(sourcePath, temporaryPath, overwrite: true);
+            File.Move(temporaryPath, destinationPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temporaryPath))
+            {
+                File.Delete(temporaryPath);
+            }
+        }
+    }
+
+    private static void WriteTextAtomically(string destinationPath, string value)
+    {
+        var temporaryPath = $"{destinationPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllText(temporaryPath, value, Encoding.UTF8);
+            File.Move(temporaryPath, destinationPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temporaryPath))
+            {
+                File.Delete(temporaryPath);
+            }
         }
     }
 
@@ -1176,8 +1431,19 @@ internal static class AccountManager
         return DefaultAccountId;
     }
 
-    private static string GetStoredCodexHome(AccountSnapshot account) =>
-        GetStoredCodexHome(account.Id, account.CodexHome);
+    private static string GetStoredCodexHome(AccountSnapshot account)
+    {
+        var candidate = ExpandPath(account.CodexHome);
+        if (string.Equals(
+                Path.GetFullPath(candidate).TrimEnd(Path.DirectorySeparatorChar),
+                Path.GetFullPath(RealCodexHome).TrimEnd(Path.DirectorySeparatorChar),
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return GetStoredCodexHome(account.Id);
+        }
+
+        return GetStoredCodexHome(account.Id, candidate);
+    }
 
     private static string ResolveCodexHome(
         AccountSettings.Account account,
@@ -1343,7 +1609,10 @@ internal static class AccountManager
 
     private static void EnsureReloadKeybindingsForKnownProfiles()
     {
-        EnsureAntigravityReloadKeybinding(GetDefaultAntigravityProfilePath());
+        foreach (var target in SupportedIdeTargets)
+        {
+            EnsureIdeReloadKeybinding(target.DefaultProfilePath);
+        }
 
         try
         {
@@ -1354,7 +1623,7 @@ internal static class AccountManager
 
             foreach (var profile in Directory.EnumerateDirectories(IdeProfilesDirectory))
             {
-                EnsureAntigravityReloadKeybinding(profile);
+                EnsureIdeReloadKeybinding(profile);
             }
         }
         catch (Exception ex)
@@ -1363,7 +1632,7 @@ internal static class AccountManager
         }
     }
 
-    private static void EnsureAntigravityReloadKeybinding(string ideProfile)
+    private static void EnsureIdeReloadKeybinding(string ideProfile)
     {
         try
         {
@@ -1384,7 +1653,7 @@ internal static class AccountManager
                 File.WriteAllText(keybindingsPath,
                     $"[{Environment.NewLine}{entry}{Environment.NewLine}]{Environment.NewLine}",
                     Encoding.UTF8);
-                Log($"Created Antigravity reload keybinding: {keybindingsPath}");
+                Log($"Created IDE reload keybinding: {keybindingsPath}");
                 return;
             }
 
@@ -1412,7 +1681,7 @@ internal static class AccountManager
                 File.WriteAllText(keybindingsPath,
                     $"[{Environment.NewLine}{entry}{Environment.NewLine}]{Environment.NewLine}",
                     Encoding.UTF8);
-                Log($"Reset malformed Antigravity keybindings file and added reload shortcut: {keybindingsPath}");
+                Log($"Reset malformed IDE keybindings file and added reload shortcut: {keybindingsPath}");
                 return;
             }
 
@@ -1430,24 +1699,25 @@ internal static class AccountManager
                 Environment.NewLine +
                 text[closeIndex..];
             File.WriteAllText(keybindingsPath, updated, Encoding.UTF8);
-            Log($"Added Antigravity reload keybinding: {keybindingsPath}");
+            Log($"Added IDE reload keybinding: {keybindingsPath}");
         }
         catch (Exception ex)
         {
-            Log($"Failed to ensure Antigravity reload keybinding in {ideProfile}: {ex.Message}");
+            Log($"Failed to ensure IDE reload keybinding in {ideProfile}: {ex.Message}");
         }
     }
 
-    private static bool SendReloadShortcutToAntigravityWindow(
+    private static bool SendReloadShortcutToIdeWindow(
         int processId,
-        AccountSnapshot account)
+        AccountSnapshot account,
+        string ideDisplayName)
     {
         var script = string.Join(Environment.NewLine, new[]
         {
             "$ErrorActionPreference = \"Stop\"",
             "$shell = New-Object -ComObject WScript.Shell",
             $"if (-not $shell.AppActivate({processId})) {{",
-            "    throw \"Antigravity IDE penceresi one getirilemedi.\"",
+            $"    throw \"{ideDisplayName} window could not be activated.\"",
             "}",
             "Start-Sleep -Milliseconds 300",
             "$shell.SendKeys(\"^%+r\")"
@@ -1474,14 +1744,14 @@ internal static class AccountManager
             using var process = Process.Start(info);
             if (process is null)
             {
-                Log($"Failed to start reload shortcut sender for account {account.Id}");
+                Log($"Failed to start {ideDisplayName} reload shortcut sender for account {account.Id}");
                 return false;
             }
 
             if (!process.WaitForExit(8000))
             {
                 process.Kill(entireProcessTree: true);
-                Log($"Reload shortcut sender timed out for account {account.Id}");
+                Log($"{ideDisplayName} reload shortcut sender timed out for account {account.Id}");
                 return false;
             }
 
@@ -1492,12 +1762,12 @@ internal static class AccountManager
 
             var error = process.StandardError.ReadToEnd().Trim();
             var output = process.StandardOutput.ReadToEnd().Trim();
-            Log($"Reload shortcut sender failed for account {account.Id}: exit={process.ExitCode}; error={error}; output={output}");
+            Log($"{ideDisplayName} reload shortcut sender failed for account {account.Id}: exit={process.ExitCode}; error={error}; output={output}");
             return false;
         }
         catch (Exception ex)
         {
-            Log($"Reload shortcut sender failed for account {account.Id}: {ex.Message}");
+            Log($"{ideDisplayName} reload shortcut sender failed for account {account.Id}: {ex.Message}");
             return false;
         }
     }
@@ -1598,15 +1868,6 @@ internal static class AccountManager
         }
     }
 
-    [DllImport("user32.dll")]
-    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-
-    [DllImport("user32.dll")]
-    private static extern bool SetForegroundWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern bool IsIconic(IntPtr hWnd);
-
     private sealed class AccountSettings
     {
         public string ActiveAccountId { get; set; } = DefaultAccountId;
@@ -1619,8 +1880,31 @@ internal static class AccountManager
             public string Email { get; set; } = "";
             public string CodexHome { get; set; } = "";
             public string RateLimitText { get; set; } = "";
+            public bool AutoStartRateLimitWindow { get; set; }
+            public long AutoStartScheduledResetAtUnix { get; set; }
+            public long AutoStartLastAttemptedResetAtUnix { get; set; }
+            public long AutoStartLastSucceededResetAtUnix { get; set; }
+            public long AutoStartLastEmptyWindowAttemptAtUnix { get; set; }
         }
     }
 }
 
-internal sealed record AccountSnapshot(string Id, string Label, string CodexHome);
+internal sealed record AccountSnapshot(
+    string Id,
+    string Label,
+    string CodexHome,
+    bool AutoStartRateLimitWindow = false,
+    long AutoStartScheduledResetAtUnix = 0,
+    long AutoStartLastAttemptedResetAtUnix = 0,
+    long AutoStartLastEmptyWindowAttemptAtUnix = 0);
+
+internal sealed record IdeTarget(
+    string Id,
+    string DisplayName,
+    string[] ProcessNames,
+    string DefaultProfilePath);
+
+internal sealed record RunningIdeWindow(
+    IdeTarget Target,
+    int ProcessId,
+    string Title);

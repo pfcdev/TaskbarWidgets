@@ -4,7 +4,10 @@ namespace TaskbarWidgets.Loader.Core;
 
 internal static class CommunityWidgetUpdateChecker
 {
-    private const string LibraryBaseUrl = "https://pfcsoft.com/twidget_library";
+    internal const string LibraryBaseUrl = "https://pfcsoft.com/twidget_library";
+    internal const string VersionHeader = "X-TaskbarWidgets-Version";
+    internal static string ApplicationVersion { get; } =
+        typeof(CommunityWidgetUpdateChecker).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
     private static readonly TimeSpan CheckInterval = TimeSpan.FromHours(6);
     private static readonly TimeSpan InitialDelay = TimeSpan.FromSeconds(20);
     private static readonly HttpClient Client = CreateClient();
@@ -30,8 +33,8 @@ internal static class CommunityWidgetUpdateChecker
     {
         try
         {
-            var index = await ReadObjectAsync($"{LibraryBaseUrl}/index.json", cancellationToken);
-            if (index["schemaVersion"]?.GetValue<int?>() != 1 || index["widgets"] is not JsonArray ids || ids.Count > 200)
+            var index = await ReadObjectAsync($"{LibraryBaseUrl}/api.php?action=library", cancellationToken);
+            if (index["widgets"] is not JsonArray widgets || widgets.Count > 200)
             {
                 throw new InvalidDataException("The community library index is invalid.");
             }
@@ -40,15 +43,17 @@ internal static class CommunityWidgetUpdateChecker
                 .Where(widget => widget.Valid && !widget.Trusted)
                 .ToDictionary(widget => widget.Id, StringComparer.OrdinalIgnoreCase);
             var updates = new JsonArray();
-            foreach (var idNode in ids)
+            if (index["downloadAllowed"]?.GetValue<bool>() != true)
             {
-                var id = idNode?.GetValue<string>();
+                WriteState("unsupported", null, updates);
+                return;
+            }
+            foreach (var info in widgets.OfType<JsonObject>())
+            {
+                var id = info["id"]?.GetValue<string>();
                 if (string.IsNullOrWhiteSpace(id) || !installed.TryGetValue(id, out var local)) continue;
-                var info = await ReadObjectAsync($"{LibraryBaseUrl}/{id}/info.json", cancellationToken);
-                var remoteId = info["id"]?.GetValue<string>();
                 var availableVersion = info["version"]?.GetValue<string>();
-                if (!string.Equals(remoteId, id, StringComparison.Ordinal) ||
-                    !IsNewerVersion(availableVersion, local.Version)) continue;
+                if (!IsNewerVersion(availableVersion, local.Version)) continue;
                 updates.Add(new JsonObject
                 {
                     ["widgetId"] = id,
@@ -118,7 +123,8 @@ internal static class CommunityWidgetUpdateChecker
     private static HttpClient CreateClient()
     {
         var client = new HttpClient { Timeout = TimeSpan.FromSeconds(12), MaxResponseContentBufferSize = 262_144 };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("TaskbarWidgets-CommunityUpdateChecker/1");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("TaskbarWidgets-CommunityUpdateChecker/2");
+        client.DefaultRequestHeaders.Add(VersionHeader, ApplicationVersion);
         return client;
     }
 

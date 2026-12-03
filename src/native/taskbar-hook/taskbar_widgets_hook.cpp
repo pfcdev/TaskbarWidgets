@@ -20,15 +20,21 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <ctime>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <winrt/base.h>
@@ -41,16 +47,22 @@
 #include <winrt/Windows.UI.Core.h>
 #include <winrt/Windows.UI.Input.h>
 #include <winrt/Windows.UI.Text.h>
+#include <winrt/Windows.UI.ViewManagement.h>
 #include <winrt/Windows.UI.Xaml.h>
+#include <winrt/Windows.UI.Xaml.Automation.h>
+#include <winrt/Windows.UI.Xaml.Automation.Peers.h>
+#include <winrt/Windows.UI.Xaml.Automation.Provider.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Input.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
+#include <winrt/Windows.UI.Xaml.Media.Animation.h>
 #include <winrt/Windows.UI.Xaml.Media.Imaging.h>
 #include <winrt/Windows.UI.Xaml.Shapes.h>
 
 #include "generated/widget_catalog.g.h"
 #include "layout_math.h"
+#include "weather_display.h"
 #include "../common/json_string.h"
 #include "../common/media_visualizer_shared.h"
 #include "widget_renderer.h"
@@ -64,10 +76,14 @@ namespace wdj = winrt::Windows::Data::Json;
 namespace wst = winrt::Windows::Storage;
 namespace wuc = winrt::Windows::UI::Core;
 namespace wux = winrt::Windows::UI::Xaml;
+namespace wuxa = winrt::Windows::UI::Xaml::Automation;
+namespace wuxap = winrt::Windows::UI::Xaml::Automation::Peers;
+namespace wuxaprovider = winrt::Windows::UI::Xaml::Automation::Provider;
 namespace wuxc = winrt::Windows::UI::Xaml::Controls;
 namespace wuxcp = winrt::Windows::UI::Xaml::Controls::Primitives;
 namespace wuxi = winrt::Windows::UI::Xaml::Input;
 namespace wuxm = winrt::Windows::UI::Xaml::Media;
+namespace wuxma = winrt::Windows::UI::Xaml::Media::Animation;
 namespace wuxmi = winrt::Windows::UI::Xaml::Media::Imaging;
 namespace wuxs = winrt::Windows::UI::Xaml::Shapes;
 namespace gdi = Gdiplus;
@@ -78,10 +94,12 @@ std::atomic_bool g_delayedInitializationScheduled = false;
 std::atomic_bool g_uninitializing = false;
 std::atomic_uint g_commandSequence = 0;
 std::atomic<HANDLE> g_refreshRequestEvent = nullptr;
+std::atomic_bool g_taskbarUiaRefreshRequested = true;
+std::atomic_bool g_taskbarFoldersRuntimeEnabled = false;
 thread_local bool g_initializedForThread = false;
 bool g_inInjectTaskbarWidgetsTap = false;
 constexpr PCWSTR kTaskbarWidgetsLayoutMarkerName =
-    L"TaskbarWidgetsLayoutV20260714PercentMove";
+    L"TaskbarWidgetsLayoutV20260809AppGroup";
 constexpr double kTaskbarWidgetsExplicitColumnRightGap = 10.0;
 constexpr double kTaskbarWidgetsOverlayTrayGap = 28.0;
 constexpr double kTaskbarWidgetsOverlayMinRightReserve = 220.0;
@@ -282,10 +300,11 @@ std::string JsonEscapeUtf8(const std::wstring& value) {
 }
 
 void WriteTaskbarWidgetsCommand(const std::wstring& command,
-                              const std::wstring& accountId = L"",
-                              const std::wstring& widgetId = L"",
-                              std::optional<int> positionPct = std::nullopt,
-                              std::optional<int> offsetPx = std::nullopt) {
+                               const std::wstring& accountId = L"",
+                               const std::wstring& widgetId = L"",
+                               std::optional<int> positionPct = std::nullopt,
+                               std::optional<int> offsetPx = std::nullopt,
+                               const std::wstring& itemId = L"") {
     std::wstring directory = GetTaskbarWidgetsPath(L"Commands");
     if (directory.empty()) {
         return;
@@ -321,6 +340,10 @@ void WriteTaskbarWidgetsCommand(const std::wstring& command,
     if (offsetPx.has_value()) {
         json += ",\"offsetPx\":" + std::to_string(*offsetPx);
     }
+    if (!itemId.empty()) {
+        json += ",\"arguments\":{\"itemId\":\"" +
+                JsonEscapeUtf8(itemId) + "\"}";
+    }
     json += "}\n";
 
     HANDLE file = CreateFile(temporaryPath.c_str(), GENERIC_WRITE, 0,
@@ -338,6 +361,163 @@ void WriteTaskbarWidgetsCommand(const std::wstring& command,
     CloseHandle(file);
     if (!MoveFileEx(temporaryPath.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) {
         Wh_Log(L"Failed to publish command file: %u", GetLastError());
+        DeleteFile(temporaryPath.c_str());
+    }
+}
+
+void WriteTaskbarAppGroupAddCommand(const std::wstring& instanceId,
+                                    const std::wstring& appId,
+                                    const std::wstring& label) {
+    if (instanceId.empty() || appId.empty() || label.empty()) {
+        return;
+    }
+
+    std::wstring directory = GetTaskbarWidgetsPath(L"Commands");
+    if (directory.empty()) {
+        return;
+    }
+    CreateDirectory(directory.c_str(), nullptr);
+
+    SYSTEMTIME time{};
+    GetSystemTime(&time);
+    WCHAR fileName[128]{};
+    swprintf_s(fileName, L"\\%04u%02u%02u%02u%02u%02u%03u_%u_%u.json",
+               time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute,
+               time.wSecond, time.wMilliseconds, GetCurrentProcessId(),
+               ++g_commandSequence);
+
+    const std::wstring path = directory + fileName;
+    const std::wstring temporaryPath = path + L".tmp";
+    const long long createdAt = static_cast<long long>(std::time(nullptr));
+    const std::string json =
+        "{\"schemaVersion\":1,\"commandId\":\"" +
+        WideToUtf8(std::to_wstring(createdAt)) + "-" +
+        WideToUtf8(std::to_wstring(GetCurrentProcessId())) +
+        "\",\"action\":\"addTaskbarAppGroupItem\",\"createdAtUnix\":" +
+        std::to_string(createdAt) +
+        ",\"widgetId\":\"" + JsonEscapeUtf8(instanceId) +
+        "\",\"arguments\":{\"appId\":\"" + JsonEscapeUtf8(appId) +
+        "\",\"label\":\"" + JsonEscapeUtf8(label) + "\"}}\n";
+
+    HANDLE file = CreateFile(temporaryPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                             CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        Wh_Log(L"Failed to create App Group command: %u", GetLastError());
+        return;
+    }
+
+    DWORD written = 0;
+    const bool complete =
+        WriteFile(file, json.data(), static_cast<DWORD>(json.size()), &written,
+                  nullptr) &&
+        written == json.size();
+    FlushFileBuffers(file);
+    CloseHandle(file);
+    if (!complete ||
+        !MoveFileEx(temporaryPath.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        DeleteFile(temporaryPath.c_str());
+    }
+}
+
+void WriteTaskbarFolderGroupCommand(
+    const std::wstring& sourceAppId,
+    const std::wstring& sourceLabel,
+    const std::wstring& destinationAppId,
+    const std::wstring& destinationLabel) {
+    if (sourceAppId.empty() || sourceLabel.empty() ||
+        destinationAppId.empty() || destinationLabel.empty()) {
+        return;
+    }
+    std::wstring directory = GetTaskbarWidgetsPath(L"Commands");
+    if (directory.empty()) {
+        return;
+    }
+    CreateDirectory(directory.c_str(), nullptr);
+    SYSTEMTIME time{};
+    GetSystemTime(&time);
+    WCHAR fileName[128]{};
+    swprintf_s(fileName, L"\\%04u%02u%02u%02u%02u%02u%03u_%u_%u.json",
+               time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute,
+               time.wSecond, time.wMilliseconds, GetCurrentProcessId(),
+               ++g_commandSequence);
+    const std::wstring path = directory + fileName;
+    const std::wstring temporaryPath = path + L".tmp";
+    const long long createdAt = static_cast<long long>(std::time(nullptr));
+    const std::string json =
+        "{\"schemaVersion\":1,\"commandId\":\"" +
+        WideToUtf8(std::to_wstring(createdAt)) + "-" +
+        WideToUtf8(std::to_wstring(GetCurrentProcessId())) +
+        "\",\"action\":\"taskbarFolderGroup\",\"createdAtUnix\":" +
+        std::to_string(createdAt) +
+        ",\"arguments\":{\"source\":{\"appId\":\"" +
+        JsonEscapeUtf8(sourceAppId) + "\",\"label\":\"" +
+        JsonEscapeUtf8(sourceLabel) +
+        "\"},\"destination\":{\"appId\":\"" +
+        JsonEscapeUtf8(destinationAppId) + "\",\"label\":\"" +
+        JsonEscapeUtf8(destinationLabel) + "\"}}}\n";
+    HANDLE file = CreateFile(temporaryPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                             CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        Wh_Log(L"Failed to create Taskbar Folder command: %u", GetLastError());
+        return;
+    }
+    DWORD written = 0;
+    const bool complete =
+        WriteFile(file, json.data(), static_cast<DWORD>(json.size()), &written,
+                  nullptr) && written == json.size();
+    FlushFileBuffers(file);
+    CloseHandle(file);
+    if (!complete ||
+        !MoveFileEx(temporaryPath.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        DeleteFile(temporaryPath.c_str());
+    }
+}
+
+void WriteTaskbarFolderMemberCommand(
+    const std::wstring& action,
+    const std::wstring& folderId,
+    const std::wstring& appKey) {
+    if (folderId.empty() || appKey.empty() ||
+        (action != L"taskbarFolderLaunch" &&
+         action != L"taskbarFolderRemove")) {
+        return;
+    }
+    std::wstring directory = GetTaskbarWidgetsPath(L"Commands");
+    if (directory.empty()) {
+        return;
+    }
+    CreateDirectory(directory.c_str(), nullptr);
+    SYSTEMTIME time{};
+    GetSystemTime(&time);
+    WCHAR fileName[128]{};
+    swprintf_s(fileName, L"\\%04u%02u%02u%02u%02u%02u%03u_%u_%u.json",
+               time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute,
+               time.wSecond, time.wMilliseconds, GetCurrentProcessId(),
+               ++g_commandSequence);
+    const std::wstring path = directory + fileName;
+    const std::wstring temporaryPath = path + L".tmp";
+    const long long createdAt = static_cast<long long>(std::time(nullptr));
+    const std::string json =
+        "{\"schemaVersion\":1,\"commandId\":\"" +
+        WideToUtf8(std::to_wstring(createdAt)) + "-" +
+        WideToUtf8(std::to_wstring(GetCurrentProcessId())) +
+        "\",\"action\":\"" + JsonEscapeUtf8(action) +
+        "\",\"createdAtUnix\":" + std::to_string(createdAt) +
+        ",\"arguments\":{\"folderId\":\"" + JsonEscapeUtf8(folderId) +
+        "\",\"appKey\":\"" + JsonEscapeUtf8(appKey) + "\"}}\n";
+    HANDLE file = CreateFile(temporaryPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                             CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    DWORD written = 0;
+    const bool complete =
+        WriteFile(file, json.data(), static_cast<DWORD>(json.size()), &written,
+                  nullptr) && written == json.size();
+    FlushFileBuffers(file);
+    CloseHandle(file);
+    if (!complete ||
+        !MoveFileEx(temporaryPath.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) {
         DeleteFile(temporaryPath.c_str());
     }
 }
@@ -501,11 +681,14 @@ wuxm::SolidColorBrush MakeBrush(BYTE a, BYTE r, BYTE g, BYTE b) {
     return wuxm::SolidColorBrush(winrt::Windows::UI::Color{a, r, g, b});
 }
 
-std::vector<std::wstring> GetAntigravityProjectTitles();
+std::vector<std::wstring> GetCodexIdeProjectTitles();
 struct WidgetInstanceRuntime;
 struct DynamicWidgetDefinition;
 const DynamicWidgetDefinition* FindDynamicWidget(const std::wstring& id);
 bool HasNativeExpandedWidget(const std::wstring& id);
+bool UsesManualNativeActivation(const std::wstring& id);
+bool ShowDynamicWidgetContextMenu(const std::wstring& widgetId,
+                                  const std::wstring& instanceId);
 bool ShowDynamicWidgetPopup(const wux::UIElement& anchor,
                             const std::wstring& widgetId,
                             const std::wstring& instanceId);
@@ -515,6 +698,7 @@ wux::UIElement MakePngImage(PCWSTR assetName, double width, double height);
 long long CurrentUnixTime();
 long long CurrentUnixMillis();
 bool ExtractJsonInt64(const std::string& json, const char* key, long long& value);
+bool ExtractJsonBool(const std::string& json, const char* key, bool& value);
 void SetExpandedMode(wux::UIElement const& root, bool expanded);
 void ShowCodexHoverPopup();
 void HideCodexHoverPopup();
@@ -543,8 +727,30 @@ void ApplyTaskbarWidgetsAnchorMargin(wux::FrameworkElement const& root,
                                    wux::FrameworkElement const& trayElement);
 void RefreshParkingLotPanel(wux::UIElement const& root);
 void SetParkingLotDropHighlight(wux::UIElement const& root, bool highlighted);
+void RefreshAppGroupPanel(wux::UIElement const& root);
+bool ShowAppGroupFlyout(const wux::UIElement& anchor,
+                        const std::wstring& instanceId);
+void HideAppGroupFlyout();
+bool ShowAppGroupHoverStrip(const wux::UIElement& anchor,
+                            const std::wstring& instanceId);
+void ScheduleShowAppGroupHoverStrip(const wux::UIElement& anchor,
+                                    const std::wstring& instanceId);
+void HideAppGroupHoverStrip();
+void ScheduleHideAppGroupHoverStrip();
+void ShiftNativeTaskbarButtonsForFolderExpansion(
+    const wux::UIElement& anchor, double extraWidth, bool openLeft);
+void RestoreShiftedNativeTaskbarButtons();
+void EnsureTaskbarFolderAnchorPositionTimer();
+void PollTaskbarAppGroupingGesture();
+void ResetTaskbarFolderMouseGesture(bool restoreFolderAnchor = true);
+void ResetTaskbarFolderRuntimeStateOnCurrentThread();
+void DestroyTaskbarFolderDragPreview();
+void ApplyGroupedTaskbarButtonVisibility(
+    wux::UIElement const& root);
+bool InvokeGroupedTaskbarApp(const std::wstring& appId);
+wuxm::ImageSource FindGroupedTaskbarIconSource(const std::wstring& appId);
 void SetNamedVisibility(wux::UIElement const& root, PCWSTR name,
-                        wux::Visibility visibility);
+                         wux::Visibility visibility);
 void SetNamedIconGlyph(wux::UIElement const& root, PCWSTR name, PCWSTR glyph);
 wux::FrameworkElement FindNamedFrameworkElement(
     wux::DependencyObject const& root, PCWSTR name);
@@ -560,6 +766,7 @@ struct CodexAccountInfo {
     std::wstring label;
     std::wstring email;
     std::wstring rateLimitText;
+    bool autoStartRateLimitWindow{};
     bool active{};
 };
 
@@ -583,6 +790,9 @@ struct WidgetInstanceRuntime {
     long long moveX = 0;
     long long positionPct = -1;
     long long order = 0;
+    std::wstring weatherCity = L"Istanbul";
+    bool weatherFahrenheit = false;
+    std::wstring weatherClock = L"24h";
 };
 
 struct WidgetDragState {
@@ -615,6 +825,13 @@ thread_local std::unordered_map<uintptr_t, CachedTaskbarObstacles>
 
 struct CachedTaskbarUiaButtons {
     std::vector<RECT> rectangles;
+    struct AppButton {
+        RECT rectangle{};
+        std::wstring appId;
+        std::wstring label;
+    };
+    std::vector<AppButton> appButtons;
+    std::vector<RECT> appGroupRectangles;
     std::chrono::steady_clock::time_point capturedAt{};
 };
 
@@ -622,6 +839,7 @@ std::mutex g_taskbarUiaCacheMutex;
 std::unordered_map<HWND, CachedTaskbarUiaButtons> g_taskbarUiaButtonCache;
 
 void RefreshTaskbarUiaButtonCache();
+void CancelNativeTaskbarDrag(HWND taskbar, const POINT& point);
 
 void RefreshTaskbarObstacleCacheForDrag(
     wux::UIElement const& draggedWidget,
@@ -645,6 +863,7 @@ std::vector<WidgetLibraryHitItem> g_widgetLibraryHitItems;
 int g_widgetLibraryHoveredIndex = -1;
 HWND g_weatherMenuWindow = nullptr;
 int g_weatherMenuHoveredIndex = -1;
+WidgetInstanceRuntime g_weatherMenuWidget;
 
 wuxc::FontIcon MakeNamedStateIcon(PCWSTR name) {
     wuxc::FontIcon icon;
@@ -726,22 +945,19 @@ wux::FrameworkElement MakeWeatherPanel() {
     weather.Width(228);
     weather.Visibility(wux::Visibility::Collapsed);
     weather.CornerRadius(wux::CornerRadiusHelper::FromUniformRadius(8));
-    weather.Background(MakeBrush(0xF5, 0x11, 0x11, 0x11));
-    weather.BorderBrush(MakeBrush(0xFF, 0x2D, 0x2D, 0x2D));
     weather.BorderThickness(wux::ThicknessHelper::FromUniformLength(1));
-    weather.Padding(wux::ThicknessHelper::FromLengths(10, 1, 6, 1));
 
     wuxc::Grid layout;
-    layout.Name(L"TaskbarWidgetsMediaLayout");
-    layout.Width(212);
-    layout.Height(34);
+    layout.Width(210);
+    layout.Height(32);
+    layout.Margin(wux::ThicknessHelper::FromLengths(10, 1, 6, 1));
 
     wuxc::ColumnDefinition textColumn;
-    textColumn.Width(wux::GridLengthHelper::FromPixels(114));
+    textColumn.Width(wux::GridLengthHelper::FromPixels(106));
     wuxc::ColumnDefinition tempColumn;
-    tempColumn.Width(wux::GridLengthHelper::FromPixels(46));
+    tempColumn.Width(wux::GridLengthHelper::FromPixels(58));
     wuxc::ColumnDefinition iconColumn;
-    iconColumn.Width(wux::GridLengthHelper::FromPixels(52));
+    iconColumn.Width(wux::GridLengthHelper::FromPixels(46));
     layout.ColumnDefinitions().Append(textColumn);
     layout.ColumnDefinitions().Append(tempColumn);
     layout.ColumnDefinitions().Append(iconColumn);
@@ -755,16 +971,17 @@ wux::FrameworkElement MakeWeatherPanel() {
     textBlock.RowDefinitions().Append(cityRow);
     textBlock.RowDefinitions().Append(timeRow);
 
-    auto city = MakeNamedText(L"TaskbarWidgetsWeatherCity", L"Izmir", 11, 0xFF);
-    city.Width(112);
+    auto city = MakeNamedText(L"TaskbarWidgetsWeatherCity", L"", 11, 0xFF);
+    city.MaxWidth(104);
+    city.VerticalAlignment(wux::VerticalAlignment::Center);
     city.HorizontalAlignment(wux::HorizontalAlignment::Left);
     city.TextAlignment(wux::TextAlignment::Left);
     city.TextTrimming(wux::TextTrimming::CharacterEllipsis);
     city.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
 
     auto condition =
-        MakeNamedText(L"TaskbarWidgetsWeatherCondition", L"--:-- • --/--", 9, 0xB8);
-    condition.Width(112);
+        MakeNamedText(L"TaskbarWidgetsWeatherCondition", L"", 9, 0xB8);
+    condition.MaxWidth(104);
     condition.HorizontalAlignment(wux::HorizontalAlignment::Left);
     condition.TextAlignment(wux::TextAlignment::Left);
     condition.TextTrimming(wux::TextTrimming::CharacterEllipsis);
@@ -776,20 +993,82 @@ wux::FrameworkElement MakeWeatherPanel() {
     wuxc::Grid::SetColumn(textBlock, 0);
 
     auto temp = MakeNamedText(L"TaskbarWidgetsWeatherTemp", L"--\x00B0", 21, 0xFF);
-    temp.Width(44);
     temp.VerticalAlignment(wux::VerticalAlignment::Center);
-    temp.HorizontalAlignment(wux::HorizontalAlignment::Right);
-    temp.TextAlignment(wux::TextAlignment::Right);
-    wuxc::Grid::SetColumn(temp, 1);
+    wuxc::Viewbox fittedTemperature;
+    fittedTemperature.MaxWidth(58);
+    fittedTemperature.MaxHeight(32);
+    fittedTemperature.StretchDirection(wuxc::StretchDirection::DownOnly);
+    fittedTemperature.HorizontalAlignment(wux::HorizontalAlignment::Right);
+    fittedTemperature.Child(temp);
+    wuxc::Grid::SetColumn(fittedTemperature, 1);
 
-    auto icon = MakePngImage(L"weather\\rain.png", 46, 34);
+    auto icon = MakePngImage(L"weather\\cloud.png", 46, 32);
     SetElementName(icon.as<wux::FrameworkElement>(), L"TaskbarWidgetsWeatherIcon");
     wuxc::Grid::SetColumn(icon.as<wux::FrameworkElement>(), 2);
 
     layout.Children().Append(textBlock.as<wux::UIElement>());
-    layout.Children().Append(temp.as<wux::UIElement>());
+    layout.Children().Append(fittedTemperature);
     layout.Children().Append(icon);
-    weather.Child(layout);
+    wuxc::Grid surface;
+    wuxc::Border hover;
+    hover.CornerRadius(wux::CornerRadiusHelper::FromUniformRadius(7));
+    hover.IsHitTestVisible(false);
+    hover.Opacity(0.0);
+    surface.Children().Append(hover);
+    surface.Children().Append(layout);
+    weather.Child(surface);
+    auto applyTheme = [city, temp, condition, hover](const wuxc::Border& panel) {
+        const bool light = panel.ActualTheme() == wux::ElementTheme::Light;
+        HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW)};
+        const bool highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+                                  (contrast.dwFlags & HCF_HIGHCONTRASTON) != 0;
+        const auto surfaceColor = GetSysColor(COLOR_WINDOW);
+        const auto textColor = GetSysColor(COLOR_WINDOWTEXT);
+        const BYTE base = light ? 0xF3 : 0x2B;
+        const BYTE foreground = light ? 0x1A : 0xF7;
+        const BYTE subdued = light ? 0x51 : 0xC9;
+        const auto text = highContrast
+            ? MakeBrush(0xFF, GetRValue(textColor), GetGValue(textColor), GetBValue(textColor))
+            : MakeBrush(0xFF, foreground, foreground, foreground);
+        city.Foreground(text);
+        temp.Foreground(text);
+        condition.Foreground(highContrast ? text : MakeBrush(0xFF, subdued, subdued, subdued));
+        panel.BorderBrush(highContrast ? text : light ? MakeBrush(0x28, 0x00, 0x00, 0x00)
+                                                        : MakeBrush(0x35, 0xFF, 0xFF, 0xFF));
+        hover.Background(light ? MakeBrush(0x14, 0x00, 0x00, 0x00) : MakeBrush(0x1C, 0xFF, 0xFF, 0xFF));
+        if (highContrast) {
+            panel.Background(MakeBrush(0xFF, GetRValue(surfaceColor), GetGValue(surfaceColor), GetBValue(surfaceColor)));
+            return;
+        }
+        panel.Background(MakeBrush(0xFF, base, base, base));
+        try {
+            const winrt::Windows::UI::ViewManagement::UISettings settings;
+            if (settings.AdvancedEffectsEnabled()) {
+                wuxm::AcrylicBrush acrylic;
+                acrylic.BackgroundSource(wuxm::AcrylicBackgroundSource::Backdrop);
+                acrylic.TintColor({0xFF, base, base, base});
+                acrylic.FallbackColor({0xFF, base, base, base});
+                acrylic.TintOpacity(light ? 0.78 : 0.73);
+                panel.Background(acrylic);
+            }
+            if (settings.AnimationsEnabled()) {
+                wux::ScalarTransition fade;
+                fade.Duration(std::chrono::milliseconds(140));
+                hover.OpacityTransition(fade);
+            } else {
+                hover.OpacityTransition(nullptr);
+            }
+        } catch (...) {
+            // The solid theme color also works on surfaces that cannot render acrylic.
+        }
+    };
+    applyTheme(weather);
+    weather.ActualThemeChanged([applyTheme](auto const& sender, auto const&) {
+        applyTheme(sender.template as<wuxc::Border>());
+    });
+    weather.PointerEntered([hover](auto const&, auto const&) { hover.Opacity(1.0); });
+    weather.PointerExited([hover](auto const&, auto const&) { hover.Opacity(0.0); });
+    weather.PointerCanceled([hover](auto const&, auto const&) { hover.Opacity(0.0); });
     return weather;
 }
 
@@ -1667,6 +1946,107 @@ wux::FrameworkElement MakeParkingLotPanel() {
     return panel;
 }
 
+wux::FrameworkElement MakeAppGroupPanel() {
+    wuxc::Button button;
+    button.Name(L"TaskbarWidgetsAppGroupButton");
+    button.Width(44);
+    button.Height(40);
+    button.MinWidth(0);
+    button.MinHeight(0);
+    button.Padding(wux::ThicknessHelper::FromUniformLength(0));
+    button.BorderThickness(wux::ThicknessHelper::FromUniformLength(0));
+    button.Background(MakeBrush(0x01, 0x00, 0x00, 0x00));
+    button.HorizontalAlignment(wux::HorizontalAlignment::Center);
+    button.VerticalAlignment(wux::VerticalAlignment::Center);
+    button.HorizontalContentAlignment(wux::HorizontalAlignment::Center);
+    button.VerticalContentAlignment(wux::VerticalAlignment::Center);
+    button.Visibility(wux::Visibility::Collapsed);
+    button.IsTabStop(true);
+    wuxa::AutomationProperties::SetAutomationId(
+        button, L"TaskbarWidgetsAppGroupButton");
+    wuxa::AutomationProperties::SetName(button, L"Apps group");
+    wuxa::AutomationProperties::SetHelpText(
+        button, L"Opens the applications in this taskbar group");
+
+    wuxc::Canvas stack;
+    stack.Width(44);
+    stack.Height(38);
+    stack.IsHitTestVisible(false);
+
+    constexpr double lefts[] = {1.0, 9.0, 17.0};
+    constexpr double tops[] = {11.0, 6.0, 1.0};
+    constexpr winrt::Windows::UI::Color fills[] = {
+        {0xF8, 0x12, 0x1A, 0x2A},
+        {0xF8, 0x16, 0x25, 0x35},
+        {0xF8, 0x1E, 0x2F, 0x46}};
+    for (int index = 2; index >= 0; --index) {
+        const std::wstring suffix = std::to_wstring(index);
+        wuxc::Border frame;
+        frame.Name(winrt::hstring(
+            L"TaskbarWidgetsAppGroupIconFrame" + suffix));
+        frame.Width(26);
+        frame.Height(26);
+        frame.CornerRadius(wux::CornerRadiusHelper::FromUniformRadius(7));
+        frame.Background(wuxm::SolidColorBrush(fills[index]));
+        frame.BorderBrush(MakeBrush(0xD8, 0x8B, 0xA3, 0xBE));
+        frame.BorderThickness(wux::ThicknessHelper::FromUniformLength(1));
+        frame.Visibility(wux::Visibility::Collapsed);
+        wuxc::Canvas::SetLeft(frame, lefts[index]);
+        wuxc::Canvas::SetTop(frame, tops[index]);
+        wuxc::Canvas::SetZIndex(frame, 3 - index);
+
+        wuxc::Grid iconContent;
+        iconContent.Width(24);
+        iconContent.Height(24);
+
+        auto fallback = MakeNamedText(
+            (L"TaskbarWidgetsAppGroupFallback" + suffix).c_str(),
+            L"A", 11, 0xF2);
+        fallback.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
+        fallback.HorizontalAlignment(wux::HorizontalAlignment::Center);
+        fallback.VerticalAlignment(wux::VerticalAlignment::Center);
+
+        wuxc::Image image;
+        image.Name(winrt::hstring(
+            L"TaskbarWidgetsAppGroupIcon" + suffix));
+        image.Width(22);
+        image.Height(22);
+        image.Stretch(wuxm::Stretch::Uniform);
+        image.HorizontalAlignment(wux::HorizontalAlignment::Center);
+        image.VerticalAlignment(wux::VerticalAlignment::Center);
+        image.Visibility(wux::Visibility::Collapsed);
+
+        iconContent.Children().Append(fallback.as<wux::UIElement>());
+        iconContent.Children().Append(image.as<wux::UIElement>());
+        frame.Child(iconContent);
+        stack.Children().Append(frame.as<wux::UIElement>());
+    }
+
+    wuxc::Border countBadge;
+    countBadge.Name(L"TaskbarWidgetsAppGroupCountBadge");
+    countBadge.MinWidth(16);
+    countBadge.Height(16);
+    countBadge.Padding(wux::ThicknessHelper::FromLengths(3, 0, 3, 0));
+    countBadge.CornerRadius(wux::CornerRadiusHelper::FromUniformRadius(8));
+    countBadge.Background(MakeBrush(0xFF, 0x25, 0x75, 0xB7));
+    countBadge.BorderBrush(MakeBrush(0xF0, 0xD9, 0xEE, 0xFF));
+    countBadge.BorderThickness(wux::ThicknessHelper::FromUniformLength(1));
+    countBadge.Visibility(wux::Visibility::Collapsed);
+    wuxc::Canvas::SetLeft(countBadge, 28);
+    wuxc::Canvas::SetTop(countBadge, 0);
+    wuxc::Canvas::SetZIndex(countBadge, 10);
+
+    auto countText = MakeNamedText(
+        L"TaskbarWidgetsAppGroupCountText", L"0", 8, 0xFF);
+    countText.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
+    countText.VerticalAlignment(wux::VerticalAlignment::Center);
+    countBadge.Child(countText);
+    stack.Children().Append(countBadge.as<wux::UIElement>());
+
+    button.Content(stack);
+    return button;
+}
+
 wux::FrameworkElement MakeDynamicWidgetPanel() {
     wuxc::Border panel;
     panel.Name(L"TaskbarWidgetsDynamicPanel");
@@ -1781,7 +2161,7 @@ wux::FrameworkElement MakeTaskbarWidgetsWidgetRoot(const WidgetInstanceRuntime& 
     titleLine.HorizontalAlignment(wux::HorizontalAlignment::Center);
     titleLine.VerticalAlignment(wux::VerticalAlignment::Center);
 
-    auto title = MakeNamedText(L"TaskbarWidgetsTitle", L"Antigravity", 10, 0xF0);
+    auto title = MakeNamedText(L"TaskbarWidgetsTitle", L"Codex", 10, 0xF0);
     title.HorizontalAlignment(wux::HorizontalAlignment::Left);
     title.TextAlignment(wux::TextAlignment::Left);
     title.TextTrimming(wux::TextTrimming::CharacterEllipsis);
@@ -1881,12 +2261,30 @@ wux::FrameworkElement MakeTaskbarWidgetsWidgetRoot(const WidgetInstanceRuntime& 
 
     root.Children().Append(compact.as<wux::UIElement>());
     root.Children().Append(expanded.as<wux::UIElement>());
-    root.Children().Append(MakeWeatherPanel().as<wux::UIElement>());
+    if (instance.designId == L"weather-static") {
+        root.Children().Append(MakeWeatherPanel().as<wux::UIElement>());
+    }
     root.Children().Append(MakeDiscordPanel().as<wux::UIElement>());
     root.Children().Append(MakeMediaPanel().as<wux::UIElement>());
     root.Children().Append(MakeSteamDownloadPanel().as<wux::UIElement>());
     root.Children().Append(MakeSystemMetricPanel().as<wux::UIElement>());
     root.Children().Append(MakeParkingLotPanel().as<wux::UIElement>());
+    auto appGroupPanel = MakeAppGroupPanel();
+    if (auto appGroupButton = appGroupPanel.try_as<wuxc::Button>()) {
+        appGroupButton.Click(
+            [root, appGroupButton](auto const&, wux::RoutedEventArgs const&) {
+                ShowAppGroupHoverStrip(
+                    appGroupButton.as<wux::UIElement>(),
+                    GetWidgetInstanceFromRoot(root.as<wux::UIElement>()));
+            });
+        appGroupButton.RightTapped(
+            [](auto const&, wuxi::RightTappedRoutedEventArgs const& args) {
+                WriteTaskbarWidgetsCommand(
+                    L"openSettings", L"", L"app-group");
+                args.Handled(true);
+            });
+    }
+    root.Children().Append(appGroupPanel.as<wux::UIElement>());
     root.Children().Append(MakeDynamicWidgetPanel().as<wux::UIElement>());
 
     wuxc::Border layoutMarker;
@@ -1897,18 +2295,33 @@ wux::FrameworkElement MakeTaskbarWidgetsWidgetRoot(const WidgetInstanceRuntime& 
     auto dragState = std::make_shared<WidgetDragState>();
     root.PointerEntered([root](auto const&, auto const&) {
         auto element = root.as<wux::UIElement>();
-        if (GetWidgetDesignFromRoot(element) == L"codex-status") {
+        const auto design = GetWidgetDesignFromRoot(element);
+        if (design == L"codex-status") {
             SetExpandedMode(element, true);
+        } else if (design == L"app-group") {
+            auto anchor = FindNamedFrameworkElement(
+                element, L"TaskbarWidgetsAppGroupButton");
+            if (anchor) {
+                ShowAppGroupHoverStrip(
+                    anchor.as<wux::UIElement>(),
+                    GetWidgetInstanceFromRoot(element));
+            }
         }
     });
     root.PointerExited([root](auto const&, auto const&) {
         auto element = root.as<wux::UIElement>();
-        if (GetWidgetDesignFromRoot(element) == L"codex-status") {
+        const auto design = GetWidgetDesignFromRoot(element);
+        if (design == L"codex-status") {
             SetExpandedMode(element, false);
             HideCodexHoverPopup();
+        } else if (design == L"app-group") {
+            ScheduleHideAppGroupHoverStrip();
         }
     });
     root.PointerPressed([root, dragState](auto const&, wuxi::PointerRoutedEventArgs const& args) {
+        if (GetWidgetDesignFromRoot(root.as<wux::UIElement>()) == L"app-group") {
+            HideAppGroupHoverStrip();
+        }
         if (GetWidgetDesignFromRoot(root.as<wux::UIElement>()) == L"parking-lot") {
             // A drag that starts on the visible parked-item row exports the
             // item. Empty space, the dashed edge, and the empty prompt retain
@@ -2053,6 +2466,10 @@ wux::FrameworkElement MakeTaskbarWidgetsWidgetRoot(const WidgetInstanceRuntime& 
             ShowWidgetLibraryWindow();
         } else if (activeDesign == L"parking-lot") {
             CycleParkingLotSelection(root.as<wux::UIElement>());
+        } else if (activeDesign == L"app-group") {
+            // The real Button opens the flyout for mouse, touch, Enter and
+            // Space. A tap routed from that button must not fall through to a
+            // different widget's legacy action.
         } else if (activeDesign == L"media-player") {
             // Transport controls handle their own taps so custom left/right
             // ordering cannot turn visualizer clicks into media commands.
@@ -2073,6 +2490,11 @@ wux::FrameworkElement MakeTaskbarWidgetsWidgetRoot(const WidgetInstanceRuntime& 
         auto design = GetWidgetDesignFromRoot(root.as<wux::UIElement>());
         if (design == L"parking-lot") {
             ShowParkingLotContextMenu(root.as<wux::UIElement>());
+        } else if (design == L"app-group") {
+            WriteTaskbarWidgetsCommand(L"openSettings", L"", L"app-group");
+        } else if (UsesManualNativeActivation(design)) {
+            ShowDynamicWidgetContextMenu(
+                design, GetWidgetInstanceFromRoot(root.as<wux::UIElement>()));
         } else if (design.rfind(L"system-", 0) == 0 || FindDynamicWidget(design)) {
             WriteTaskbarWidgetsCommand(L"openSettings", L"", design);
         } else {
@@ -2113,8 +2535,11 @@ std::wstring GetCodexStatusPath() {
     return GetTaskbarWidgetsPath(L"State\\codex-status.json");
 }
 
-std::wstring GetWeatherStatusPath() {
-    return GetTaskbarWidgetsPath(L"State\\weather-static.json");
+std::wstring GetWeatherStatusPath(const std::wstring& instanceId) {
+    if (instanceId.empty() || _wcsicmp(instanceId.c_str(), L"weather-static") == 0) {
+        return GetTaskbarWidgetsPath(L"State\\weather-static.json");
+    }
+    return GetTaskbarWidgetsPath((L"State\\weather-static\\instance-" + instanceId + L".json").c_str());
 }
 
 std::wstring GetDiscordStatusPath() {
@@ -2410,6 +2835,14 @@ bool HasNativeExpandedWidget(const std::wstring& id) {
     const auto* definition = FindDynamicWidget(id);
     return definition &&
            _wcsicmp(definition->renderer.c_str(), L"native") == 0 &&
+           definition->expandedLayout;
+}
+
+bool UsesManualNativeActivation(const std::wstring& id) {
+    const auto* definition = FindDynamicWidget(id);
+    return definition &&
+           _wcsicmp(definition->renderer.c_str(), L"native") == 0 &&
+           _wcsicmp(definition->activation.c_str(), L"manual") == 0 &&
            definition->expandedLayout;
 }
 
@@ -2732,6 +3165,7 @@ struct SystemMetricWidgetSettings {
     bool combineLogicalCores = false;
     bool separateUtilization = true;
     bool autoBandwidth = true;
+    bool boldText = false;
     double bandwidthKiloBytes = 125000.0;
 };
 
@@ -2740,7 +3174,9 @@ double SystemMetricWidgetWidth(const std::wstring& widgetId);
 SystemMetricWidgetSettings ReadSystemMetricWidgetSettings(
     const std::wstring& widgetId) {
     SystemMetricWidgetSettings settings;
-    if (widgetId == L"system-storage") {
+    if (widgetId == L"system-disk-usage") {
+        settings.displayMode = L"text";
+    } else if (widgetId == L"system-storage") {
         settings.displayMode = L"text";
         settings.firstColor = L"#FFFFFFFF";
         settings.secondColor = L"#FFFFFFFF";
@@ -2765,6 +3201,7 @@ SystemMetricWidgetSettings ReadSystemMetricWidgetSettings(
 
         ExtractJsonString(object, "displayMode", settings.displayMode);
         ExtractJsonString(object, "outlineColor", settings.outlineColor);
+        ExtractJsonBool(object, "boldText", settings.boldText);
         if (widgetId == L"system-cpu") {
             ExtractJsonString(object, "userColor", settings.firstColor);
             ExtractJsonString(object, "systemColor", settings.secondColor);
@@ -2782,7 +3219,7 @@ SystemMetricWidgetSettings ReadSystemMetricWidgetSettings(
             ExtractJsonString(object, "receiveColor", settings.secondColor);
             ExtractJsonBool(object, "autoBandwidth", settings.autoBandwidth);
             ExtractJsonDouble(object, "bandwidthKiloBytes", settings.bandwidthKiloBytes);
-        } else if (widgetId == L"system-memory") {
+        } else if (widgetId == L"system-memory" || widgetId == L"system-disk-usage") {
             ExtractJsonString(object, "usedColor", settings.firstColor);
         }
         break;
@@ -2867,6 +3304,19 @@ std::vector<WidgetInstanceRuntime> ReadWidgetInstances() {
         if (!IsSafeWidgetInstanceId(widget.instanceId)) {
             continue;
         }
+        if (widget.designId == L"weather-static") {
+            std::wstring city;
+            if (ExtractJsonString(object, "city", city)) {
+                const auto first = city.find_first_not_of(L" \t\r\n");
+                if (first != std::wstring::npos) {
+                    widget.weatherCity = city.substr(first, city.find_last_not_of(L" \t\r\n") - first + 1);
+                }
+            }
+            std::wstring unit;
+            widget.weatherFahrenheit = ExtractJsonString(object, "temperatureUnit", unit) &&
+                                       _wcsicmp(unit.c_str(), L"F") == 0;
+            ExtractJsonString(object, "clockDisplay", widget.weatherClock);
+        }
         widgets.push_back(widget);
     }
 
@@ -2945,6 +3395,8 @@ std::vector<CodexAccountInfo> ReadCodexAccounts() {
             ExtractJsonString(object, "label", account.label);
             ExtractJsonString(object, "email", account.email);
             ExtractJsonString(object, "rateLimitText", account.rateLimitText);
+            ExtractJsonBool(object, "autoStartRateLimitWindow",
+                            account.autoStartRateLimitWindow);
             if (!account.id.empty()) {
                 if (account.label.empty()) {
                     account.label = account.id;
@@ -2959,7 +3411,7 @@ std::vector<CodexAccountInfo> ReadCodexAccounts() {
     }
 
     if (accounts.empty()) {
-        accounts.push_back({L"default", L"Default", L"", L"", true});
+        accounts.push_back({L"default", L"Default", L"", L"", false, true});
     } else if (std::none_of(accounts.begin(), accounts.end(),
                             [](const CodexAccountInfo& account) {
                                 return account.active;
@@ -3174,7 +3626,7 @@ void DrawCodexHoverPopup(HDC dc, RECT clientRect) {
         DEFAULT_PITCH | FF_DONTCARE, L"Segoe MDL2 Assets");
 
     RECT titleRect{14, 8, clientRect.right - 14, 28};
-    DrawPopupText(dc, L"Active Antigravity Windows", titleRect,
+    DrawPopupText(dc, L"Active Codex IDE Windows", titleRect,
                   RGB(248, 250, 252), titleFont);
 
     int y = 34;
@@ -3268,7 +3720,7 @@ void HideCodexHoverPopup() {
 
 void ShowCodexHoverPopup() {
     try {
-        g_codexHoverTitles = GetAntigravityProjectTitles();
+        g_codexHoverTitles = GetCodexIdeProjectTitles();
         if (g_codexHoverTitles.size() <= 1) {
             HideCodexHoverPopup();
             return;
@@ -3426,7 +3878,17 @@ void DrawAccountMenuPopup(HDC dc, RECT clientRect) {
         PCWSTR glyph;
         PCWSTR label;
     };
-    constexpr ActionRow actions[] = {
+    bool autoStartEnabled = false;
+    for (const auto& account : g_accountMenuAccounts) {
+        if (account.active) {
+            autoStartEnabled = account.autoStartRateLimitWindow;
+            break;
+        }
+    }
+    const ActionRow actions[] = {
+        {autoStartEnabled ? L"\xE73E" : L"\xE711",
+         autoStartEnabled ? L"Auto-start quota window: On"
+                          : L"Auto-start quota window: Off"},
         {L"\xE710", L"Add Codex account"},
         {L"\xE77B", L"Login active Codex account"},
         {L"\xE74D", L"Delete active Codex account"},
@@ -3486,13 +3948,15 @@ void RebuildAccountMenuHitItems(int width) {
     }
 
     constexpr PCWSTR commands[] = {
+        L"toggleAutoStartRateLimitWindow",
         L"addAccount",
         L"loginActiveAccount",
         L"deleteAccount",
         L"restartIde"};
     for (PCWSTR command : commands) {
         std::wstring accountId;
-        if (_wcsicmp(command, L"deleteAccount") == 0) {
+        if (_wcsicmp(command, L"deleteAccount") == 0 ||
+            _wcsicmp(command, L"toggleAutoStartRateLimitWindow") == 0) {
             accountId = activeAccountId;
         }
         g_accountMenuHitItems.push_back(AccountMenuHitItem{
@@ -3681,11 +4145,11 @@ void ShowAccountMenu(wux::FrameworkElement const& root) {
         g_accountMenuAccounts = ReadCodexAccounts();
         if (g_accountMenuAccounts.empty()) {
             g_accountMenuAccounts.push_back(
-                {L"default", L"Default", L"", L"", true});
+                {L"default", L"Default", L"", L"", false, true});
         }
         constexpr int width = 336;
         int height = 58 + static_cast<int>(g_accountMenuAccounts.size()) * 56 +
-                     12 + 4 * 36 + 10;
+                     12 + 5 * 36 + 10;
         RebuildAccountMenuHitItems(width);
 
         constexpr PCWSTR className = L"TaskbarWidgetsAccountMenuPopup";
@@ -3921,7 +4385,7 @@ void DrawWidgetLibraryWindow(HDC dc, RECT clientRect) {
 
     DrawWidgetLibraryCard(
         dc, GetWidgetLibraryCardRect(0, width), L"\xE950", L"Codex Status",
-        L"Current Antigravity / Codex quota design",
+        L"Codex CLI / VS Code / Antigravity status",
         L"Rate limit, reset, weekly quota, 30-day token metrics",
         activeDesign == L"codex-status", g_widgetLibraryHoveredIndex == 1,
         titleFont, detailFont, smallFont, iconFont, RGB(56, 189, 248));
@@ -4130,6 +4594,8 @@ struct CodexStatusSnapshot {
     std::wstring taskState = L"IDLE";
     std::wstring taskLabel = L"IDLE";
     std::wstring taskTitle;
+    std::wstring taskSource = L"Codex";
+    std::wstring taskProject;
     long long taskUpdatedAtUnix = 0;
 };
 
@@ -4158,6 +4624,8 @@ CodexStatusSnapshot ReadCodexStatusSnapshot() {
     ExtractJsonString(json, "taskState", snapshot.taskState);
     ExtractJsonString(json, "taskLabel", snapshot.taskLabel);
     ExtractJsonString(json, "taskTitle", snapshot.taskTitle);
+    ExtractJsonString(json, "taskSource", snapshot.taskSource);
+    ExtractJsonString(json, "taskProject", snapshot.taskProject);
     ExtractJsonInt64(json, "taskUpdatedAtUnix", snapshot.taskUpdatedAtUnix);
     return snapshot;
 }
@@ -4172,7 +4640,7 @@ struct WeatherDaySnapshot {
 struct WeatherSnapshot {
     bool loaded{};
     long long updatedAtUnix = 0;
-    std::wstring location = L"Izmir";
+    std::wstring location;
     double temperature = 0;
     double apparentTemperature = 0;
     double humidity = 0;
@@ -4237,13 +4705,10 @@ std::wstring WeatherDescription(int code) {
     return L"Weather";
 }
 
-std::wstring FormatTemperature(double value) {
-    WCHAR buffer[24]{};
-    swprintf_s(buffer, L"%.0f\x00B0", value);
-    return buffer;
-}
-
-std::wstring FormatWeatherDate(long long unixTime) {
+std::wstring FormatWeatherDate(long long unixTime, const std::wstring& clock) {
+    if (clock == L"hidden" || unixTime <= 0) {
+        return {};
+    }
     FILETIME fileTime{};
     ULONGLONG value =
         (static_cast<ULONGLONG>(unixTime) * 10000000ULL) + 116444736000000000ULL;
@@ -4256,8 +4721,14 @@ std::wstring FormatWeatherDate(long long unixTime) {
     SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local);
 
     WCHAR buffer[32]{};
-    swprintf_s(buffer, L"%02u:%02u • %02u/%02u", local.wHour, local.wMinute,
-               local.wDay, local.wMonth);
+    if (clock == L"12h") {
+        const auto hour = local.wHour % 12 == 0 ? 12 : local.wHour % 12;
+        swprintf_s(buffer, L"%u:%02u %ls • %02u/%02u", hour, local.wMinute,
+                   local.wHour < 12 ? L"AM" : L"PM", local.wDay, local.wMonth);
+    } else {
+        swprintf_s(buffer, L"%02u:%02u • %02u/%02u", local.wHour, local.wMinute,
+                   local.wDay, local.wMonth);
+    }
     return buffer;
 }
 
@@ -4268,14 +4739,17 @@ std::wstring FormatMediaPosition(long long seconds) {
     return buffer;
 }
 
-WeatherSnapshot ReadWeatherSnapshot() {
+WeatherSnapshot ReadWeatherSnapshot(const WidgetInstanceRuntime& widget) {
     WeatherSnapshot snapshot;
-    std::string json = ReadUtf8File(GetWeatherStatusPath());
-    if (json.empty()) {
+    std::string json = ReadUtf8File(GetWeatherStatusPath(widget.instanceId));
+    std::wstring requestedCity;
+    if (!ExtractJsonBool(json, "loaded", snapshot.loaded) || !snapshot.loaded ||
+        (ExtractJsonString(json, "requestedCity", requestedCity) &&
+         _wcsicmp(requestedCity.c_str(), widget.weatherCity.c_str()) != 0)) {
+        snapshot.loaded = false;
         return snapshot;
     }
 
-    snapshot.loaded = true;
     ExtractJsonInt64(json, "updatedAtUnix", snapshot.updatedAtUnix);
     ExtractJsonString(json, "location", snapshot.location);
     ExtractJsonDouble(json, "temperature", snapshot.temperature);
@@ -4497,9 +4971,151 @@ struct SystemMetricSnapshot {
     long long receiveLinkSpeedBitsPerSecond{};
     long long sendLinkSpeedBitsPerSecond{};
     long long usedBytes{};
+    long long freeBytes{};
     long long totalBytes{};
     double usedPercent{};
+    std::wstring drive;
 };
+
+struct AppGroupItemSnapshot {
+    std::wstring itemId;
+    std::wstring label;
+    std::wstring iconPath;
+    std::wstring appId;
+};
+
+struct AppGroupSnapshot {
+    bool loaded{};
+    std::wstring instanceId = L"app-group";
+    std::wstring groupName = L"Apps";
+    std::wstring anchorAppKey;
+    std::vector<AppGroupItemSnapshot> items;
+};
+
+struct TaskbarFoldersNativeSnapshot {
+    bool loaded{};
+    bool enabled{};
+    long long revision{};
+    std::vector<AppGroupSnapshot> folders;
+};
+
+struct TaskbarFolderDropPreviewRequest {
+    bool show{};
+    std::wstring sourceAppId;
+    std::wstring sourceLabel;
+    std::wstring targetAppId;
+    std::wstring targetLabel;
+    HWND targetTaskbar{};
+    RECT targetRectangle{};
+    POINT cursor{};
+    bool ready{};
+};
+
+TaskbarFoldersNativeSnapshot ReadTaskbarFoldersSnapshot() {
+    TaskbarFoldersNativeSnapshot result;
+    const std::wstring path =
+        GetTaskbarWidgetsPath(L"State\\taskbar-folders.json");
+    std::string json = ReadUtf8File(path);
+    if (json.empty() || json.size() > 256 * 1024) {
+        return result;
+    }
+
+    long long schemaVersion = 0;
+    std::wstring widgetId;
+    std::wstring status;
+    if (!ExtractJsonInt64(json, "schemaVersion", schemaVersion) ||
+        schemaVersion != 1 ||
+        !ExtractJsonString(json, "widgetId", widgetId) ||
+        _wcsicmp(widgetId.c_str(), L"taskbar-folders") != 0 ||
+        !ExtractJsonString(json, "status", status) ||
+        _wcsicmp(status.c_str(), L"ok") != 0) {
+        return result;
+    }
+
+    bool enabled = false;
+    if (!ExtractJsonBool(json, "enabled", enabled) || !enabled) {
+        result.loaded = true;
+        return result;
+    }
+    result.enabled = true;
+    ExtractJsonInt64(json, "revision", result.revision);
+    for (const auto& folder : ExtractJsonObjectArray(json, "folders")) {
+        if (result.folders.size() >= 24) {
+            break;
+        }
+        AppGroupSnapshot snapshot;
+        ExtractJsonString(folder, "id", snapshot.instanceId);
+        if (snapshot.instanceId.empty() || snapshot.instanceId.size() > 80) {
+            continue;
+        }
+        ExtractJsonString(folder, "name", snapshot.groupName);
+        if (snapshot.groupName.empty()) {
+            snapshot.groupName = L"Apps";
+        } else if (snapshot.groupName.size() > 64) {
+            snapshot.groupName.resize(64);
+        }
+        ExtractJsonString(folder, "anchorAppKey", snapshot.anchorAppKey);
+        for (const auto& object : ExtractJsonObjectArray(folder, "members")) {
+            if (snapshot.items.size() >= 8) {
+                break;
+            }
+            AppGroupItemSnapshot item;
+            ExtractJsonString(object, "appKey", item.itemId);
+            ExtractJsonString(object, "label", item.label);
+            ExtractJsonString(object, "iconPath", item.iconPath);
+            ExtractJsonString(object, "appId", item.appId);
+            if (item.itemId.empty() || item.itemId.size() > 80 ||
+                item.label.empty() || item.label.size() > 96 ||
+                item.iconPath.size() > 2048 || item.appId.empty() ||
+                item.appId.size() > 512 ||
+                !std::all_of(item.itemId.begin(), item.itemId.end(), [](wchar_t value) {
+                    return (value >= L'a' && value <= L'z') ||
+                           (value >= L'A' && value <= L'Z') ||
+                           (value >= L'0' && value <= L'9') ||
+                           value == L'-' || value == L'_';
+                })) {
+                continue;
+            }
+            snapshot.items.push_back(std::move(item));
+        }
+        const auto anchor = std::find_if(
+            snapshot.items.begin(), snapshot.items.end(),
+            [&snapshot](const auto& item) {
+                return item.itemId == snapshot.anchorAppKey;
+            });
+        if (anchor != snapshot.items.end() && anchor != snapshot.items.begin()) {
+            std::rotate(snapshot.items.begin(), anchor, anchor + 1);
+        }
+        if (snapshot.items.size() >= 2) {
+            snapshot.loaded = true;
+            result.folders.push_back(std::move(snapshot));
+        }
+    }
+    result.loaded = true;
+    return result;
+}
+
+AppGroupSnapshot ReadAppGroupSnapshot(
+    const std::wstring& folderId = L"") {
+    const auto folders = ReadTaskbarFoldersSnapshot();
+    if (!folders.loaded || !folders.enabled) {
+        return {};
+    }
+    if (folderId.empty()) {
+        if (!folders.folders.empty()) {
+            return folders.folders.front();
+        }
+        AppGroupSnapshot empty;
+        empty.loaded = true;
+        return empty;
+    }
+    const auto found = std::find_if(
+        folders.folders.begin(), folders.folders.end(),
+        [&folderId](const auto& folder) {
+            return _wcsicmp(folder.instanceId.c_str(), folderId.c_str()) == 0;
+        });
+    return found != folders.folders.end() ? *found : AppGroupSnapshot{};
+}
 
 SystemMetricSnapshot ReadSystemMetricSnapshot(const std::wstring& widgetId) {
     SystemMetricSnapshot snapshot;
@@ -4557,6 +5173,11 @@ SystemMetricSnapshot ReadSystemMetricSnapshot(const std::wstring& widgetId) {
         ExtractJsonDouble(json, "sendBytesPerSecond", snapshot.secondaryRate);
         ExtractJsonInt64(json, "receiveLinkSpeedBitsPerSecond", snapshot.receiveLinkSpeedBitsPerSecond);
         ExtractJsonInt64(json, "sendLinkSpeedBitsPerSecond", snapshot.sendLinkSpeedBitsPerSecond);
+    } else if (widgetId == L"system-disk-usage") {
+        ExtractJsonString(json, "drive", snapshot.drive);
+        ExtractJsonInt64(json, "usedBytes", snapshot.usedBytes);
+        ExtractJsonInt64(json, "freeBytes", snapshot.freeBytes);
+        ExtractJsonDouble(json, "usedPercent", snapshot.usedPercent);
     } else if (widgetId == L"system-memory") {
         ExtractJsonInt64(json, "usedBytes", snapshot.usedBytes);
         ExtractJsonInt64(json, "totalBytes", snapshot.totalBytes);
@@ -4582,6 +5203,10 @@ SystemMetricSnapshot ReadSystemMetricSnapshot(const std::wstring& widgetId) {
 
 double SystemMetricWidgetWidth(const std::wstring& widgetId) {
     auto settings = ReadSystemMetricWidgetSettings(widgetId);
+    if (widgetId == L"system-disk-usage") {
+        return settings.displayMode == L"text" ? 112.0
+             : settings.displayMode == L"bar" ? 8.0 : 24.0;
+    }
     if (widgetId == L"system-storage" || widgetId == L"system-network") {
         return settings.displayMode == L"text" ? 93.0
              : settings.displayMode == L"bar" ? 8.0 : 24.0;
@@ -4623,7 +5248,10 @@ std::wstring FormatMetricRate(double bytesPerSecond) {
 std::wstring FormatMetricBytes(long long bytes) {
     double value = static_cast<double>(std::max(0LL, bytes));
     const wchar_t* unit = L"B";
-    if (value >= 1024.0 * 1024.0 * 1024.0) {
+    if (value >= 1024.0 * 1024.0 * 1024.0 * 1024.0) {
+        value /= 1024.0 * 1024.0 * 1024.0 * 1024.0;
+        unit = L"TB";
+    } else if (value >= 1024.0 * 1024.0 * 1024.0) {
         value /= 1024.0 * 1024.0 * 1024.0;
         unit = L"GB";
     } else if (value >= 1024.0 * 1024.0) {
@@ -4672,7 +5300,19 @@ int HitTestWeatherMenuItem(POINT point, RECT clientRect) {
 }
 
 void DrawWeatherMenuPopup(HDC dc, RECT clientRect) {
-    HBRUSH background = CreateSolidBrush(RGB(17, 17, 17));
+    bool light = false;
+    try {
+        const auto backgroundColor = winrt::Windows::UI::ViewManagement::UISettings().GetColorValue(
+            winrt::Windows::UI::ViewManagement::UIColorType::Background);
+        light = backgroundColor.R + backgroundColor.G + backgroundColor.B > 380;
+    } catch (...) {}
+    HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW)};
+    const bool highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+                              (contrast.dwFlags & HCF_HIGHCONTRASTON) != 0;
+    const auto foreground = highContrast ? GetSysColor(COLOR_WINDOWTEXT) : light ? RGB(26, 26, 26) : RGB(247, 247, 247);
+    const auto subdued = highContrast ? foreground : light ? RGB(88, 88, 88) : RGB(185, 185, 195);
+    HBRUSH background = CreateSolidBrush(highContrast ? GetSysColor(COLOR_WINDOW)
+                                                      : light ? RGB(249, 249, 249) : RGB(43, 43, 43));
     FillRect(dc, &clientRect, background);
     DeleteObject(background);
 
@@ -4697,18 +5337,22 @@ void DrawWeatherMenuPopup(HDC dc, RECT clientRect) {
 
     RECT settingsRect = GetWeatherSettingsButtonRect(clientRect);
     if (g_weatherMenuHoveredIndex == 0) {
-        HBRUSH hoverBrush = CreateSolidBrush(RGB(34, 34, 34));
+        HBRUSH hoverBrush = CreateSolidBrush(highContrast ? GetSysColor(COLOR_WINDOW)
+                                                         : light ? RGB(229, 229, 229) : RGB(63, 63, 63));
         FillRect(dc, &settingsRect, hoverBrush);
         DeleteObject(hoverBrush);
     }
-    DrawPopupText(dc, L"\xE713", settingsRect, RGB(218, 218, 224), iconFont,
+    DrawPopupText(dc, L"\xE713", settingsRect, foreground, iconFont,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    WeatherSnapshot weather = ReadWeatherSnapshot();
-    std::vector<WeatherDaySnapshot> days = weather.days;
-    if (days.empty()) {
+    WeatherSnapshot weather = ReadWeatherSnapshot(g_weatherMenuWidget);
+    RECT titleRect{24, 10, settingsRect.left - 8, 48};
+    DrawPopupText(dc, weather.loaded ? weather.location : g_weatherMenuWidget.weatherCity, titleRect,
+                  foreground, dayFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    auto& days = weather.days;
+    if (weather.loaded && days.empty()) {
         days.push_back(WeatherDaySnapshot{
-            .label = L"Bugün",
+            .label = L"Today",
             .weatherCode = weather.weatherCode,
             .max = weather.temperature,
             .min = weather.apparentTemperature,
@@ -4721,19 +5365,19 @@ void DrawWeatherMenuPopup(HDC dc, RECT clientRect) {
     for (size_t i = 0; i < days.size() && i < 7; ++i) {
         const auto& day = days[i];
         RECT dayRect{paddingX, y, paddingX + 90, y + rowHeight};
-        RECT maxRect{clientRect.right - 108, y, clientRect.right - 64,
+        RECT maxRect{clientRect.right - 146, y, clientRect.right - 83,
                      y + rowHeight};
-        RECT minRect{clientRect.right - 56, y, clientRect.right - 18,
+        RECT minRect{clientRect.right - 78, y, clientRect.right - 18,
                      y + rowHeight};
 
-        DrawPopupText(dc, day.label, dayRect, RGB(245, 245, 245), dayFont);
+        DrawPopupText(dc, day.label, dayRect, foreground, dayFont);
         DrawWeatherIcon(dc, WeatherIconAsset(day.weatherCode), paddingX + 108,
                         y + 3, 44, 44);
-        DrawPopupText(dc, FormatTemperature(day.max), maxRect,
-                      RGB(245, 245, 245), tempFont,
+        DrawPopupText(dc, taskbar_widgets::FormatWeatherTemperature(day.max, g_weatherMenuWidget.weatherFahrenheit), maxRect,
+                      foreground, tempFont,
                       DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        DrawPopupText(dc, FormatTemperature(day.min), minRect,
-                      RGB(168, 168, 176), tempFont,
+        DrawPopupText(dc, taskbar_widgets::FormatWeatherTemperature(day.min, g_weatherMenuWidget.weatherFahrenheit), minRect,
+                      subdued, tempFont,
                       DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         y += rowHeight;
     }
@@ -4742,7 +5386,7 @@ void DrawWeatherMenuPopup(HDC dc, RECT clientRect) {
         RECT statusRect{paddingX, clientRect.bottom - 34, clientRect.right - paddingX,
                         clientRect.bottom - 12};
         DrawPopupText(dc, L"Weather data is loading...", statusRect,
-                      RGB(168, 168, 176), detailFont);
+                      subdued, detailFont);
     }
 
     DeleteObject(dayFont);
@@ -4756,6 +5400,10 @@ LRESULT CALLBACK WeatherMenuWindowProc(HWND window,
                                        WPARAM wParam,
                                        LPARAM lParam) {
     switch (message) {
+        case WM_TIMER:
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+
         case WM_ERASEBKGND:
             return 1;
 
@@ -4855,12 +5503,17 @@ LRESULT CALLBACK WeatherMenuWindowProc(HWND window,
 
 void ShowWeatherMenu(wux::FrameworkElement const& root) {
     try {
-        (void)root;
-
+        const auto instanceId = GetWidgetInstanceFromRoot(root.as<wux::UIElement>());
         if (g_weatherMenuWindow && IsWindow(g_weatherMenuWindow)) {
             DestroyWindow(g_weatherMenuWindow);
-            return;
+            if (instanceId == g_weatherMenuWidget.instanceId) return;
         }
+        const auto widgets = ReadWidgetInstances();
+        const auto instance = std::find_if(widgets.begin(), widgets.end(), [&instanceId](const auto& widget) {
+            return widget.instanceId == instanceId;
+        });
+        if (instance == widgets.end()) return;
+        g_weatherMenuWidget = *instance;
 
         constexpr PCWSTR className = L"TaskbarWidgetsWeatherPopup";
         static bool classRegistered = false;
@@ -4901,6 +5554,7 @@ void ShowWeatherMenu(wux::FrameworkElement const& root) {
                      popupRect.top, width, height,
                      SWP_NOACTIVATE | SWP_SHOWWINDOW);
         SetCapture(g_weatherMenuWindow);
+        SetTimer(g_weatherMenuWindow, 1, 1000, nullptr);
         InvalidateRect(g_weatherMenuWindow, nullptr, TRUE);
         Wh_Log(L"Weather popup shown at %d,%d %dx%d",
                popupRect.left, popupRect.top, width, height);
@@ -5046,25 +5700,29 @@ std::wstring Trim(const std::wstring& value) {
     return value.substr(start, end - start);
 }
 
-std::wstring ExtractAntigravityProjectTitle(const std::wstring& title) {
-    size_t marker = title.find(L" - Antigravity");
-    if (marker == std::wstring::npos) {
-        marker = title.find(L"Antigravity");
+std::wstring ExtractCodexIdeProjectTitle(const std::wstring& title) {
+    constexpr std::wstring_view markers[] = {
+        L" - Antigravity", L" - Visual Studio Code", L" - Code - Insiders"};
+    size_t marker = std::wstring::npos;
+    for (const auto candidate : markers) {
+        marker = title.rfind(candidate);
+        if (marker != std::wstring::npos) {
+            break;
+        }
     }
-
     if (marker == std::wstring::npos) {
         return {};
     }
 
-    std::wstring project = Trim(title.substr(0, marker));
-    if (!project.empty()) {
-        return project;
+    std::wstring prefix = Trim(title.substr(0, marker));
+    size_t separator = prefix.rfind(L" - ");
+    if (separator != std::wstring::npos && separator + 3 < prefix.size()) {
+        prefix = Trim(prefix.substr(separator + 3));
     }
-
-    return Trim(title);
+    return prefix;
 }
 
-std::vector<std::wstring> GetAntigravityProjectTitles() {
+std::vector<std::wstring> GetCodexIdeProjectTitles() {
     std::vector<std::wstring> titles;
     EnumWindows(
         [](HWND window, LPARAM parameter) -> BOOL {
@@ -5078,7 +5736,7 @@ std::vector<std::wstring> GetAntigravityProjectTitles() {
                 return TRUE;
             }
 
-            std::wstring project = ExtractAntigravityProjectTitle(title);
+            std::wstring project = ExtractCodexIdeProjectTitle(title);
             if (!project.empty() &&
                 std::find(reinterpret_cast<std::vector<std::wstring>*>(parameter)->begin(),
                           reinterpret_cast<std::vector<std::wstring>*>(parameter)->end(),
@@ -5116,6 +5774,19 @@ wuxc::TextBlock FindNamedTextBlock(wux::DependencyObject const& root,
     auto border = root.try_as<wuxc::Border>();
     if (border && border.Child()) {
         return FindNamedTextBlock(border.Child(), name);
+    }
+
+    auto viewbox = root.try_as<wuxc::Viewbox>();
+    if (viewbox && viewbox.Child()) {
+        return FindNamedTextBlock(viewbox.Child(), name);
+    }
+
+    auto contentControl = root.try_as<wuxc::ContentControl>();
+    if (contentControl) {
+        auto content = contentControl.Content().try_as<wux::DependencyObject>();
+        if (content) {
+            return FindNamedTextBlock(content, name);
+        }
     }
 
     return nullptr;
@@ -5167,6 +5838,14 @@ wux::FrameworkElement FindNamedFrameworkElement(
     auto border = root.try_as<wuxc::Border>();
     if (border && border.Child()) {
         return FindNamedFrameworkElement(border.Child(), name);
+    }
+
+    auto contentControl = root.try_as<wuxc::ContentControl>();
+    if (contentControl) {
+        auto content = contentControl.Content().try_as<wux::DependencyObject>();
+        if (content) {
+            return FindNamedFrameworkElement(content, name);
+        }
     }
 
     return nullptr;
@@ -6135,23 +6814,42 @@ wuxm::Brush MakeMediaControlsGradientBrush(
     return brush;
 }
 
-wuxc::TextBlock MakeXMeterTextLine(const std::wstring& text,
+wuxc::Viewbox MakeXMeterTextLine(const std::wstring& text,
                                    double width,
+                                   double height,
                                    double fontSize,
                                    const winrt::Windows::UI::Color& color,
-                                   wux::TextAlignment alignment) {
+                                   wux::TextAlignment alignment,
+                                   bool bold) {
     auto block = MakeText(text.c_str(), fontSize, 0xFF);
-    block.Width(width);
-    block.Height(12);
-    block.LineHeight(12);
     block.FontFamily(wuxm::FontFamily(L"Segoe UI"));
-    block.FontWeight(winrt::Windows::UI::Text::FontWeights::Normal());
+    block.FontWeight(bold ? winrt::Windows::UI::Text::FontWeights::Bold()
+                          : winrt::Windows::UI::Text::FontWeights::Normal());
     block.Foreground(wuxm::SolidColorBrush(color));
     block.HorizontalAlignment(wux::HorizontalAlignment::Center);
     block.VerticalAlignment(wux::VerticalAlignment::Center);
     block.TextAlignment(alignment);
     block.TextTrimming(wux::TextTrimming::None);
-    return block;
+    wuxc::Viewbox fit;
+    fit.MaxWidth(width);
+    fit.MaxHeight(height);
+    fit.Stretch(wuxm::Stretch::Uniform);
+    fit.StretchDirection(wuxc::StretchDirection::DownOnly);
+    fit.HorizontalAlignment(alignment == wux::TextAlignment::Right ? wux::HorizontalAlignment::Right
+                            : alignment == wux::TextAlignment::Left ? wux::HorizontalAlignment::Left
+                            : wux::HorizontalAlignment::Center);
+    fit.VerticalAlignment(wux::VerticalAlignment::Center);
+    fit.Child(block);
+    return fit;
+}
+
+double SystemMetricTextRowHeight() {
+    try {
+        const winrt::Windows::UI::ViewManagement::UISettings settings;
+        return taskbar_widgets::SystemMeterTextRowHeight(settings.TextScaleFactor());
+    } catch (...) {
+        return 12.0;
+    }
 }
 
 wux::UIElement MakeXMeterTextPair(const std::wstring& top,
@@ -6160,20 +6858,22 @@ wux::UIElement MakeXMeterTextPair(const std::wstring& top,
                                   double fontSize,
                                   const winrt::Windows::UI::Color& primary,
                                   const winrt::Windows::UI::Color& secondary,
+                                  double rowHeight,
+                                  bool bold,
                                   wux::TextAlignment alignment = wux::TextAlignment::Center) {
     wuxc::Grid grid;
     grid.Width(width);
-    grid.Height(24);
+    grid.Height(rowHeight * 2.0);
     grid.VerticalAlignment(wux::VerticalAlignment::Center);
     wuxc::RowDefinition firstRow;
-    firstRow.Height(wux::GridLengthHelper::FromPixels(12));
+    firstRow.Height(wux::GridLengthHelper::FromPixels(rowHeight));
     wuxc::RowDefinition secondRow;
-    secondRow.Height(wux::GridLengthHelper::FromPixels(12));
+    secondRow.Height(wux::GridLengthHelper::FromPixels(rowHeight));
     grid.RowDefinitions().Append(firstRow);
     grid.RowDefinitions().Append(secondRow);
 
-    auto first = MakeXMeterTextLine(top, width, fontSize, primary, alignment);
-    auto second = MakeXMeterTextLine(bottom, width, fontSize, secondary, alignment);
+    auto first = MakeXMeterTextLine(top, width, rowHeight, fontSize, primary, alignment, bold);
+    auto second = MakeXMeterTextLine(bottom, width, rowHeight, fontSize, secondary, alignment, bold);
     wuxc::Grid::SetRow(second, 1);
     grid.Children().Append(first.as<wux::UIElement>());
     grid.Children().Append(second.as<wux::UIElement>());
@@ -6185,10 +6885,12 @@ wux::UIElement MakeXMeterRatePair(const std::wstring& top,
                                   bool showTopArrow,
                                   bool showBottomArrow,
                                   const winrt::Windows::UI::Color& topColor,
-                                  const winrt::Windows::UI::Color& bottomColor) {
+                                  const winrt::Windows::UI::Color& bottomColor,
+                                  double rowHeight,
+                                  bool bold) {
     wuxc::Grid grid;
     grid.Width(93);
-    grid.Height(24);
+    grid.Height(rowHeight * 2.0);
     wuxc::ColumnDefinition valueColumn;
     valueColumn.Width(wux::GridLengthHelper::FromPixels(69));
     wuxc::ColumnDefinition gapColumn;
@@ -6199,18 +6901,18 @@ wux::UIElement MakeXMeterRatePair(const std::wstring& top,
     grid.ColumnDefinitions().Append(gapColumn);
     grid.ColumnDefinitions().Append(arrowColumn);
     wuxc::RowDefinition topRow;
-    topRow.Height(wux::GridLengthHelper::FromPixels(12));
+    topRow.Height(wux::GridLengthHelper::FromPixels(rowHeight));
     wuxc::RowDefinition bottomRow;
-    bottomRow.Height(wux::GridLengthHelper::FromPixels(12));
+    bottomRow.Height(wux::GridLengthHelper::FromPixels(rowHeight));
     grid.RowDefinitions().Append(topRow);
     grid.RowDefinitions().Append(bottomRow);
 
-    auto topValue = MakeXMeterTextLine(top, 69, 10, topColor, wux::TextAlignment::Right);
-    auto bottomValue = MakeXMeterTextLine(bottom, 69, 10, bottomColor, wux::TextAlignment::Right);
-    auto topArrow = MakeXMeterTextLine(showTopArrow ? L"\x25B2" : L"", 21, 10, topColor, wux::TextAlignment::Center);
-    auto bottomArrow = MakeXMeterTextLine(showBottomArrow ? L"\x25BC" : L"", 21, 10, bottomColor, wux::TextAlignment::Center);
-    topArrow.FontFamily(wuxm::FontFamily(L"Arial"));
-    bottomArrow.FontFamily(wuxm::FontFamily(L"Arial"));
+    auto topValue = MakeXMeterTextLine(top, 69, rowHeight, 10, topColor, wux::TextAlignment::Right, bold);
+    auto bottomValue = MakeXMeterTextLine(bottom, 69, rowHeight, 10, bottomColor, wux::TextAlignment::Right, bold);
+    auto topArrow = MakeXMeterTextLine(showTopArrow ? L"\x25B2" : L"", 21, rowHeight, 10, topColor, wux::TextAlignment::Center, bold);
+    auto bottomArrow = MakeXMeterTextLine(showBottomArrow ? L"\x25BC" : L"", 21, rowHeight, 10, bottomColor, wux::TextAlignment::Center, bold);
+    topArrow.Child().as<wuxc::TextBlock>().FontFamily(wuxm::FontFamily(L"Arial"));
+    bottomArrow.Child().as<wuxc::TextBlock>().FontFamily(wuxm::FontFamily(L"Arial"));
     wuxc::Grid::SetRow(bottomValue, 1);
     wuxc::Grid::SetRow(bottomArrow, 1);
     wuxc::Grid::SetColumn(topArrow, 2);
@@ -6412,6 +7114,10 @@ void UpdateSystemMetricPanel(wux::UIElement const& root,
         secondaryText = FormatMetricRate(snapshot.secondaryRate);
         primaryRatio = snapshot.primaryPercent;
         secondaryRatio = snapshot.secondaryPercent;
+    } else if (snapshot.loaded && widgetId == L"system-disk-usage") {
+        primaryText = snapshot.drive + L"  " + FormatMetricBytes(snapshot.usedBytes) + L" used";
+        secondaryText = FormatMetricBytes(snapshot.freeBytes) + L" free";
+        primaryRatio = snapshot.usedPercent;
     } else if (snapshot.loaded && widgetId == L"system-network") {
         primaryText = FormatMetricRate(snapshot.secondaryRate); // Send, top.
         secondaryText = FormatMetricRate(snapshot.primaryRate); // Receive, bottom.
@@ -6435,20 +7141,25 @@ void UpdateSystemMetricPanel(wux::UIElement const& root,
     auto meter = meterElement ? meterElement.try_as<wuxc::StackPanel>() : nullptr;
     if (!meter) return;
     double widgetWidth = SystemMetricWidgetWidth(widgetId);
+    const double rowHeight = settings.displayMode == L"text" ? SystemMetricTextRowHeight() : 12.0;
+    const double widgetHeight = rowHeight * 2.0;
     if (auto rootElement = root.try_as<wux::FrameworkElement>()) {
         rootElement.Width(widgetWidth);
+        rootElement.Height(widgetHeight);
         rootElement.Margin(wux::ThicknessHelper::FromLengths(0, 0, 0, 0));
     }
     if (auto panel = FindNamedFrameworkElement(root, L"TaskbarWidgetsSystemPanel")) {
         panel.Width(widgetWidth);
-        panel.Height(24);
+        panel.Height(widgetHeight);
     }
     meter.Width(widgetWidth);
-    meter.Height(24);
+    meter.Height(widgetHeight);
 
     std::wstring signature = widgetId + L"|" + settings.displayMode + L"|" +
                              settings.firstColor + L"|" + settings.secondColor + L"|" + settings.outlineColor + L"|" +
-                             primaryText + L"|" + secondaryText;
+                             primaryText + L"|" + secondaryText + L"|" +
+                             std::to_wstring(rowHeight) + L"|" +
+                             (settings.boldText ? L"bold" : L"regular");
     if (widgetId == L"system-cpu" && settings.showIndividualCores) {
         for (const auto& core : snapshot.cores) {
             signature += L"|" + core.id + L":" +
@@ -6463,9 +7174,14 @@ void UpdateSystemMetricPanel(wux::UIElement const& root,
     }
     meter.Tag(winrt::box_value(winrt::hstring(signature)));
     ClearXMeterChildren(meter);
+    if (widgetId == L"system-disk-usage") {
+        const auto details = snapshot.loaded ? primaryText + L"\n" + secondaryText : L"Drive unavailable";
+        wuxc::ToolTipService::SetToolTip(meter, winrt::box_value(winrt::hstring(details)));
+    }
 
     if (!snapshot.loaded) {
-        meter.Children().Append(MakeXMeterTextPair(L"--", L"", std::max(8.0, widgetWidth), 10, primary, secondary));
+        meter.Children().Append(MakeXMeterTextPair(L"--", L"", std::max(8.0, widgetWidth), 10,
+            primary, secondary, rowHeight, settings.boldText));
         return;
     }
 
@@ -6500,21 +7216,24 @@ void UpdateSystemMetricPanel(wux::UIElement const& root,
                     ? std::to_wstring(static_cast<int>(std::round(user))) + L"%"
                     : L"";
                 meter.Children().Append(MakeXMeterTextPair(
-                    top, bottom, 44, 10, secondary, primary));
+                    top, bottom, 44, 10, secondary, primary, rowHeight, settings.boldText));
             }
         } else if (widgetId == L"system-storage") {
             meter.Children().Append(MakeXMeterRatePair(
                 primaryText, secondaryText, snapshot.primaryRate >= 1000.0,
-                snapshot.secondaryRate >= 1000.0, primary, secondary));
+                snapshot.secondaryRate >= 1000.0, primary, secondary, rowHeight, settings.boldText));
         } else if (widgetId == L"system-network") {
             meter.Children().Append(MakeXMeterRatePair(
                 primaryText, secondaryText, snapshot.secondaryRate >= 1000.0,
-                snapshot.primaryRate >= 1000.0, primary, secondary));
+                snapshot.primaryRate >= 1000.0, primary, secondary, rowHeight, settings.boldText));
+        } else if (widgetId == L"system-disk-usage") {
+            meter.Children().Append(MakeXMeterTextPair(
+                primaryText, secondaryText, widgetWidth, 10, primary, secondary, rowHeight, settings.boldText));
         } else {
             meter.Children().Append(MakeXMeterTextPair(
                 primaryText, secondaryText, 44, 10.0,
                 widgetId == L"system-cpu" && settings.separateUtilization ? secondary : primary,
-                primary));
+                primary, rowHeight, settings.boldText));
         }
     } else if (settings.displayMode == L"bar") {
         if (perCore) {
@@ -6807,6 +7526,15 @@ thread_local wuxc::Flyout g_dynamicWidgetPopup{nullptr};
 thread_local wuxc::Border g_dynamicWidgetPopupShell{nullptr};
 thread_local std::wstring g_dynamicWidgetPopupInstance;
 thread_local std::wstring g_dynamicWidgetPopupSignature;
+thread_local wuxc::Flyout g_appGroupFlyout{nullptr};
+thread_local wuxcp::Popup g_appGroupHoverPopup{nullptr};
+thread_local wux::DispatcherTimer g_appGroupHoverOpenTimer{nullptr};
+thread_local wux::DispatcherTimer g_appGroupHoverCloseTimer{nullptr};
+thread_local winrt::weak_ref<wux::UIElement> g_appGroupHoverPendingAnchor;
+thread_local std::wstring g_appGroupHoverPendingFolder;
+thread_local bool g_pointerInsideAppGroupHoverPopup = false;
+thread_local RECT g_appGroupHoverScreenRectangle{};
+thread_local bool g_appGroupHoverScreenRectangleValid = false;
 
 void HideDynamicWidgetPopup() {
     if (g_dynamicWidgetPopup) {
@@ -6817,6 +7545,98 @@ void HideDynamicWidgetPopup() {
     g_dynamicWidgetPopupShell = nullptr;
     g_dynamicWidgetPopupInstance.clear();
     g_dynamicWidgetPopupSignature.clear();
+}
+
+void HideAppGroupFlyout() {
+    if (g_appGroupFlyout) {
+        g_appGroupFlyout.Hide();
+        g_appGroupFlyout.Content(nullptr);
+    }
+    g_appGroupFlyout = nullptr;
+}
+
+void HideAppGroupHoverStrip() {
+    if (g_appGroupHoverOpenTimer) {
+        g_appGroupHoverOpenTimer.Stop();
+    }
+    g_appGroupHoverPendingAnchor = {};
+    g_appGroupHoverPendingFolder.clear();
+    if (g_appGroupHoverCloseTimer) {
+        g_appGroupHoverCloseTimer.Stop();
+    }
+    RestoreShiftedNativeTaskbarButtons();
+    if (g_appGroupHoverPopup) {
+        g_appGroupHoverPopup.IsOpen(false);
+        g_appGroupHoverPopup.Child(nullptr);
+    }
+    g_appGroupHoverPopup = nullptr;
+    g_pointerInsideAppGroupHoverPopup = false;
+    g_appGroupHoverScreenRectangle = {};
+    g_appGroupHoverScreenRectangleValid = false;
+}
+
+void ScheduleShowAppGroupHoverStrip(
+    const wux::UIElement& anchor,
+    const std::wstring& instanceId) {
+    if (!anchor || instanceId.empty()) {
+        return;
+    }
+    if (g_appGroupHoverCloseTimer) {
+        g_appGroupHoverCloseTimer.Stop();
+    }
+    g_appGroupHoverPendingAnchor = winrt::make_weak(anchor);
+    g_appGroupHoverPendingFolder = instanceId;
+    if (!g_appGroupHoverOpenTimer) {
+        wux::DispatcherTimer timer;
+        timer.Interval(std::chrono::milliseconds(240));
+        timer.Tick([](auto const& sender, auto const&) {
+            sender.template as<wux::DispatcherTimer>().Stop();
+            auto pendingAnchor = g_appGroupHoverPendingAnchor.get();
+            const auto pendingFolder = g_appGroupHoverPendingFolder;
+            g_appGroupHoverPendingAnchor = {};
+            g_appGroupHoverPendingFolder.clear();
+            if (pendingAnchor && !pendingFolder.empty()) {
+                ShowAppGroupHoverStrip(pendingAnchor, pendingFolder);
+            }
+        });
+        g_appGroupHoverOpenTimer = timer;
+    }
+    g_appGroupHoverOpenTimer.Stop();
+    g_appGroupHoverOpenTimer.Start();
+}
+
+void ScheduleHideAppGroupHoverStrip() {
+    if (g_appGroupHoverOpenTimer) {
+        g_appGroupHoverOpenTimer.Stop();
+    }
+    g_appGroupHoverPendingAnchor = {};
+    g_appGroupHoverPendingFolder.clear();
+    if (!g_appGroupHoverCloseTimer) {
+        wux::DispatcherTimer timer;
+        timer.Interval(std::chrono::milliseconds(220));
+        timer.Tick([](auto const& sender, auto const&) {
+            auto timer = sender.template as<wux::DispatcherTimer>();
+            timer.Stop();
+            POINT cursor{};
+            const bool pointerInsideScreenRectangle =
+                g_appGroupHoverScreenRectangleValid &&
+                GetCursorPos(&cursor) &&
+                PtInRect(&g_appGroupHoverScreenRectangle, cursor);
+            if (pointerInsideScreenRectangle ||
+                (!g_appGroupHoverScreenRectangleValid &&
+                 g_pointerInsideAppGroupHoverPopup)) {
+                // Popup/anchor PointerExited ordering varies between Windows
+                // 11 taskbar builds. Keep checking the physical hover region
+                // until the cursor actually leaves it.
+                timer.Start();
+            } else {
+                HideAppGroupHoverStrip();
+            }
+        });
+        g_appGroupHoverCloseTimer = timer;
+    }
+    g_appGroupHoverCloseTimer.Stop();
+    g_appGroupHoverCloseTimer.Start();
 }
 
 wux::UIElement BuildDynamicElement(
@@ -7059,6 +7879,103 @@ wdj::JsonObject ReadDynamicWidgetContext(const WidgetInstanceRuntime& instance) 
     return context;
 }
 
+bool ShowDynamicWidgetContextMenu(const std::wstring& widgetId,
+                                  const std::wstring& instanceId) {
+    const auto* definition = FindDynamicWidget(widgetId);
+    if (!definition || !definition->expandedLayout ||
+        _wcsicmp(definition->renderer.c_str(), L"native") != 0 ||
+        _wcsicmp(definition->activation.c_str(), L"manual") != 0) {
+        return false;
+    }
+
+    struct ContextAction {
+        std::wstring label;
+        std::wstring action;
+    };
+    std::vector<ContextAction> actions;
+    try {
+        WidgetInstanceRuntime instance;
+        instance.id = instanceId;
+        instance.instanceId = instanceId;
+        instance.designId = widgetId;
+        auto context = ReadDynamicWidgetContext(instance);
+
+        std::function<void(const wdj::JsonObject&)> collect =
+            [&](const wdj::JsonObject& node) {
+                if (actions.size() >= 16) return;
+                if (JsonString(node, L"type") == L"button") {
+                    const auto action = JsonString(node, L"action");
+                    if (!action.empty() && action != L"$close") {
+                        actions.push_back(ContextAction{
+                            DynamicStringProperty(
+                                node, context, L"label",
+                                DynamicStringProperty(
+                                    node, context, L"text", L"Action")),
+                            action});
+                    }
+                    return;
+                }
+                try {
+                    auto children = node.GetNamedArray(L"children");
+                    for (uint32_t index = 0; index < children.Size(); ++index) {
+                        collect(children.GetObjectAt(index));
+                    }
+                } catch (...) {
+                }
+            };
+        collect(definition->expandedLayout);
+        if (actions.empty()) return false;
+
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return false;
+        constexpr UINT_PTR kFirstAction = 1200;
+        constexpr UINT_PTR kSettingsAction = 1299;
+
+        bool enabled = false;
+        try {
+            enabled = context.GetNamedObject(L"data")
+                          .GetNamedBoolean(L"enabled", false);
+        } catch (...) {
+        }
+        for (size_t index = 0; index < actions.size(); ++index) {
+            UINT flags = MF_STRING;
+            if ((actions[index].action == L"enable" && enabled) ||
+                (actions[index].action == L"disable" && !enabled)) {
+                flags |= MF_GRAYED;
+            }
+            AppendMenuW(menu, flags, kFirstAction + index,
+                        actions[index].label.c_str());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kSettingsAction, L"Widget Settings");
+
+        POINT point{};
+        GetCursorPos(&point);
+        HWND owner = GetForegroundWindow();
+        if (!owner) owner = GetDesktopWindow();
+        SetForegroundWindow(owner);
+        const UINT command = TrackPopupMenu(
+            menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            point.x, point.y, 0, owner, nullptr);
+        DestroyMenu(menu);
+
+        if (command >= kFirstAction &&
+            command < kFirstAction + actions.size()) {
+            const auto& action = actions[command - kFirstAction].action;
+            if (action == L"$settings") {
+                WriteTaskbarWidgetsCommand(L"openSettings", L"", widgetId);
+            } else {
+                WriteCommunityWidgetCommand(widgetId, instanceId, action);
+            }
+        } else if (command == kSettingsAction) {
+            WriteTaskbarWidgetsCommand(L"openSettings", L"", widgetId);
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 bool ShowDynamicWidgetPopup(const wux::UIElement& anchor,
                             const std::wstring& widgetId,
                             const std::wstring& instanceId) {
@@ -7129,6 +8046,658 @@ bool ShowDynamicWidgetPopup(const wux::UIElement& anchor,
     }
 }
 
+std::wstring AppGroupItemInitial(const std::wstring& label) {
+    for (wchar_t value : label) {
+        if (value != L' ' && value != L'\t' && value != L'\r' &&
+            value != L'\n') {
+            return std::wstring(1, value);
+        }
+    }
+    return L"+";
+}
+
+void SetAppGroupIcon(wux::UIElement const& root,
+                     size_t index,
+                     const AppGroupItemSnapshot* item) {
+    const std::wstring suffix = std::to_wstring(index);
+    const std::wstring imageName = L"TaskbarWidgetsAppGroupIcon" + suffix;
+    const std::wstring fallbackName =
+        L"TaskbarWidgetsAppGroupFallback" + suffix;
+    auto imageElement = FindNamedFrameworkElement(root, imageName.c_str());
+    auto image = imageElement ? imageElement.try_as<wuxc::Image>() : nullptr;
+    auto fallback = FindNamedTextBlock(root, fallbackName.c_str());
+    auto nativeSource = item && !item->appId.empty()
+                            ? FindGroupedTaskbarIconSource(item->appId)
+                            : nullptr;
+    const bool hasFileImage = item && !item->iconPath.empty() &&
+                              FileExists(item->iconPath);
+    const bool hasImage = nativeSource || hasFileImage;
+
+    if (fallback) {
+        fallback.Text(item ? AppGroupItemInitial(item->label) : L"+");
+        fallback.Visibility(hasImage ? wux::Visibility::Collapsed
+                                     : wux::Visibility::Visible);
+    }
+    if (!image) {
+        return;
+    }
+
+    if (!hasImage) {
+        image.Source(nullptr);
+        image.Tag(nullptr);
+        image.Visibility(wux::Visibility::Collapsed);
+        return;
+    }
+    try {
+        if (nativeSource) {
+            image.Source(nativeSource);
+            image.Tag(nullptr);
+        } else {
+            SetNamedImageFileSource(root, imageName.c_str(), item->iconPath);
+        }
+        image.Visibility(wux::Visibility::Visible);
+    } catch (...) {
+        image.Source(nullptr);
+        image.Tag(nullptr);
+        image.Visibility(wux::Visibility::Collapsed);
+        if (fallback) {
+            fallback.Visibility(wux::Visibility::Visible);
+        }
+    }
+}
+
+void RefreshAppGroupPanel(wux::UIElement const& root) {
+    const AppGroupSnapshot snapshot = ReadAppGroupSnapshot();
+    // Populate the native taskbar icon cache before painting the compact stack.
+    // On the first refresh the cache is otherwise still empty and the surface
+    // stays on its text fallback until some unrelated state change occurs.
+    ApplyGroupedTaskbarButtonVisibility(root);
+    const size_t itemCount = snapshot.items.size();
+    const size_t visibleCount = std::max<size_t>(1, std::min<size_t>(3, itemCount));
+    for (size_t index = 0; index < 3; ++index) {
+        const std::wstring frameName =
+            L"TaskbarWidgetsAppGroupIconFrame" + std::to_wstring(index);
+        const bool visible = index < visibleCount;
+        SetNamedVisibility(root, frameName.c_str(),
+                           visible ? wux::Visibility::Visible
+                                    : wux::Visibility::Collapsed);
+        SetAppGroupIcon(root, index,
+                        index < itemCount ? &snapshot.items[index] : nullptr);
+    }
+
+    SetNamedText(root, L"TaskbarWidgetsAppGroupCountText",
+                 std::to_wstring(itemCount));
+    SetNamedVisibility(root, L"TaskbarWidgetsAppGroupCountBadge",
+                       itemCount > 1 ? wux::Visibility::Visible
+                                     : wux::Visibility::Collapsed);
+
+    auto buttonElement =
+        FindNamedFrameworkElement(root, L"TaskbarWidgetsAppGroupButton");
+    if (auto button = buttonElement.try_as<wuxc::Button>()) {
+        std::wstring accessibleName = snapshot.groupName + L", ";
+        accessibleName += itemCount == 0
+                              ? L"no applications configured"
+                              : std::to_wstring(itemCount) +
+                                    (itemCount == 1 ? L" application"
+                                                    : L" applications");
+        wuxa::AutomationProperties::SetName(button, accessibleName);
+    }
+}
+
+wux::UIElement MakeAppGroupFlyoutIcon(const AppGroupItemSnapshot& item) {
+    wuxc::Border frame;
+    frame.Width(32);
+    frame.Height(32);
+    frame.CornerRadius(wux::CornerRadiusHelper::FromUniformRadius(4));
+    frame.Background(MakeBrush(0x00, 0x00, 0x00, 0x00));
+    frame.BorderThickness(wux::ThicknessHelper::FromUniformLength(0));
+
+    if (!item.appId.empty()) {
+        if (auto source = FindGroupedTaskbarIconSource(item.appId)) {
+            wuxc::Image image;
+            image.Width(28);
+            image.Height(28);
+            image.Stretch(wuxm::Stretch::Uniform);
+            image.Source(source);
+            frame.Child(image);
+            return frame;
+        }
+    }
+
+    if (!item.iconPath.empty() && FileExists(item.iconPath)) {
+        try {
+            wuxmi::BitmapImage source;
+            source.UriSource(wf::Uri(ToFileUri(item.iconPath)));
+            wuxc::Image image;
+            image.Width(28);
+            image.Height(28);
+            image.Stretch(wuxm::Stretch::Uniform);
+            frame.Child(image);
+            image.Source(source);
+            return frame;
+        } catch (...) {
+        }
+    }
+
+    auto initial = MakeText(AppGroupItemInitial(item.label).c_str(), 13, 0xF4);
+    initial.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
+    initial.HorizontalAlignment(wux::HorizontalAlignment::Center);
+    initial.VerticalAlignment(wux::VerticalAlignment::Center);
+    frame.Child(initial);
+    return frame;
+}
+
+wux::UIElement MakeTaskbarFolderSlotContent(
+    const AppGroupSnapshot& snapshot) {
+    wuxc::Canvas canvas;
+    canvas.Name(L"TaskbarWidgetsTaskbarFolderSlot");
+    canvas.Width(32);
+    canvas.Height(32);
+    canvas.HorizontalAlignment(wux::HorizontalAlignment::Center);
+    canvas.VerticalAlignment(wux::VerticalAlignment::Center);
+    canvas.IsHitTestVisible(false);
+    wuxma::ContentThemeTransition contentTransition;
+    contentTransition.HorizontalOffset(8.0);
+    canvas.Transitions().Append(contentTransition);
+
+    const size_t count = std::min<size_t>(snapshot.items.size(), 4);
+    for (size_t index = 0; index < count; ++index) {
+        const bool compactGrid = count >= 3;
+        const double size = compactGrid ? 14.0 : 20.0;
+        double left = 0;
+        double top = 0;
+        if (compactGrid) {
+            left = (index % 2) * 16.0 + 1.0;
+            top = (index / 2) * 16.0 + 1.0;
+        } else if (count == 2) {
+            left = index == 0 ? 1.0 : 11.0;
+            top = index == 0 ? 5.0 : 7.0;
+        } else {
+            left = 6.0;
+            top = 6.0;
+        }
+
+        wuxc::Border tile;
+        tile.Width(size);
+        tile.Height(size);
+        tile.CornerRadius(wux::CornerRadiusHelper::FromUniformRadius(
+            compactGrid ? 3.0 : 5.0));
+        tile.Background(MakeBrush(0x28, 0xFF, 0xFF, 0xFF));
+
+        const auto& item = snapshot.items[index];
+        bool hasIcon = false;
+        if (!item.appId.empty()) {
+            if (auto source = FindGroupedTaskbarIconSource(item.appId)) {
+                wuxc::Image image;
+                image.Width(size);
+                image.Height(size);
+                image.Stretch(wuxm::Stretch::Uniform);
+                image.Source(source);
+                tile.Child(image);
+                hasIcon = true;
+            }
+        }
+        if (!hasIcon && !item.iconPath.empty() && FileExists(item.iconPath)) {
+            try {
+                wuxmi::BitmapImage source;
+                source.UriSource(wf::Uri(ToFileUri(item.iconPath)));
+                wuxc::Image image;
+                image.Width(size);
+                image.Height(size);
+                image.Stretch(wuxm::Stretch::Uniform);
+                image.Source(source);
+                tile.Child(image);
+                hasIcon = true;
+            } catch (...) {
+            }
+        }
+        if (!hasIcon) {
+            auto initial = MakeText(
+                AppGroupItemInitial(item.label).c_str(),
+                compactGrid ? 8 : 10, 0xF4);
+            initial.HorizontalAlignment(wux::HorizontalAlignment::Center);
+            initial.VerticalAlignment(wux::VerticalAlignment::Center);
+            tile.Child(initial);
+        }
+        wuxc::Canvas::SetLeft(tile, left);
+        wuxc::Canvas::SetTop(tile, top);
+        canvas.Children().Append(tile);
+    }
+    wuxa::AutomationProperties::SetName(
+        canvas, snapshot.groupName + L", " +
+                    std::to_wstring(snapshot.items.size()) + L" applications");
+    return canvas;
+}
+
+wux::UIElement MakeTaskbarFolderDropPreviewContent(
+    const TaskbarFolderDropPreviewRequest& request,
+    const wuxm::ImageSource& sourceIcon,
+    const wuxm::ImageSource& targetIcon) {
+    wuxc::Canvas canvas;
+    canvas.Name(L"TaskbarWidgetsTaskbarFolderDropPreview");
+    canvas.Width(32);
+    canvas.Height(32);
+    canvas.HorizontalAlignment(wux::HorizontalAlignment::Center);
+    canvas.VerticalAlignment(wux::VerticalAlignment::Center);
+    canvas.IsHitTestVisible(false);
+
+    const std::array<wuxm::ImageSource, 2> icons{sourceIcon, targetIcon};
+    const std::array<std::wstring, 2> labels{
+        request.sourceLabel, request.targetLabel};
+    for (size_t index = 0; index < icons.size(); ++index) {
+        wuxc::Border tile;
+        tile.Width(20);
+        tile.Height(20);
+        tile.CornerRadius(wux::CornerRadiusHelper::FromUniformRadius(5));
+        tile.Background(MakeBrush(0x28, 0xFF, 0xFF, 0xFF));
+        if (icons[index]) {
+            wuxc::Image image;
+            image.Width(20);
+            image.Height(20);
+            image.Stretch(wuxm::Stretch::Uniform);
+            image.Source(icons[index]);
+            tile.Child(image);
+        } else {
+            auto initial = MakeText(
+                AppGroupItemInitial(labels[index]).c_str(), 10, 0xF4);
+            initial.HorizontalAlignment(wux::HorizontalAlignment::Center);
+            initial.VerticalAlignment(wux::VerticalAlignment::Center);
+            tile.Child(initial);
+        }
+        wuxc::Canvas::SetLeft(tile, index == 0 ? 1.0 : 11.0);
+        wuxc::Canvas::SetTop(tile, index == 0 ? 5.0 : 7.0);
+        canvas.Children().Append(tile);
+    }
+    return canvas;
+}
+
+bool ShowAppGroupHoverStrip(const wux::UIElement& anchor,
+                            const std::wstring& instanceId) {
+    if (!anchor || instanceId.empty()) {
+        return false;
+    }
+    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
+        return false;
+    }
+
+    HideDynamicWidgetPopup();
+    HideAppGroupFlyout();
+    HideAppGroupHoverStrip();
+    try {
+        const AppGroupSnapshot snapshot = ReadAppGroupSnapshot(instanceId);
+        if (snapshot.items.empty()) {
+            return false;
+        }
+
+        auto anchorElement = anchor.as<wux::FrameworkElement>();
+        HWND taskbar = FindCurrentProcessTaskbarWindow();
+        RECT taskbarRectangle{};
+        const bool hasTaskbarRectangle =
+            taskbar && GetWindowRect(taskbar, &taskbarRectangle);
+        const double scale = taskbar
+                                 ? static_cast<double>(GetDpiForWindow(taskbar)) /
+                                       96.0
+                                 : 1.0;
+        const auto anchorPoint =
+            anchorElement.TransformToVisual(nullptr).TransformPoint({0, 0});
+        const double anchorWidth =
+            anchorElement.ActualWidth() > 0 ? anchorElement.ActualWidth() : 44.0;
+        const double buttonHeight =
+            std::clamp(anchorElement.ActualHeight(), 40.0, 48.0);
+        const double stripWidth =
+            anchorWidth * static_cast<double>(snapshot.items.size());
+
+        bool openLeft = false;
+        if (hasTaskbarRectangle) {
+            const double anchorScreenLeft =
+                taskbarRectangle.left + anchorPoint.X * scale;
+            const double anchorScreenRight =
+                anchorScreenLeft + anchorWidth * scale;
+            double leftBoundary = static_cast<double>(taskbarRectangle.left);
+            double rightBoundary = static_cast<double>(taskbarRectangle.right);
+
+            CachedTaskbarUiaButtons cached;
+            {
+                std::lock_guard lock(g_taskbarUiaCacheMutex);
+                auto found = g_taskbarUiaButtonCache.find(taskbar);
+                if (found != g_taskbarUiaButtonCache.end()) {
+                    cached = found->second;
+                }
+            }
+            auto isGroupedRectangle = [&](const RECT& rectangle) {
+                for (const auto& app : cached.appButtons) {
+                    if (!EqualRect(&rectangle, &app.rectangle)) {
+                        continue;
+                    }
+                    for (const auto& item : snapshot.items) {
+                        if (!item.appId.empty() &&
+                            _wcsicmp(item.appId.c_str(), app.appId.c_str()) == 0) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            };
+            for (const RECT& obstacle : cached.rectangles) {
+                if (isGroupedRectangle(obstacle)) {
+                    continue;
+                }
+                if (obstacle.right <= anchorScreenLeft) {
+                    leftBoundary = std::max(
+                        leftBoundary, static_cast<double>(obstacle.right));
+                } else if (obstacle.left >= anchorScreenRight) {
+                    rightBoundary = std::min(
+                        rightBoundary, static_cast<double>(obstacle.left));
+                }
+            }
+
+            const double neededExtra =
+                std::max(0.0, (stripWidth - anchorWidth) * scale);
+            const double leftSpace =
+                std::max(0.0, anchorScreenLeft - leftBoundary);
+            const double rightSpace =
+                std::max(0.0, rightBoundary - anchorScreenRight);
+            const bool preferLeft =
+                (anchorScreenLeft + anchorScreenRight) / 2.0 >=
+                (taskbarRectangle.left + taskbarRectangle.right) / 2.0;
+            if (preferLeft) {
+                openLeft = leftSpace >= neededExtra || rightSpace < neededExtra;
+            } else {
+                openLeft = !(rightSpace >= neededExtra || leftSpace < neededExtra);
+            }
+        }
+
+        wuxc::Border shell;
+        shell.Name(L"TaskbarWidgetsAppGroupHoverStrip");
+        shell.Width(stripWidth);
+        shell.Height(buttonHeight);
+        shell.Padding(wux::ThicknessHelper::FromUniformLength(0));
+        shell.CornerRadius(wux::CornerRadiusHelper::FromUniformRadius(0));
+        shell.Background(MakeBrush(0x00, 0x00, 0x00, 0x00));
+        shell.BorderThickness(wux::ThicknessHelper::FromUniformLength(0));
+
+        wuxc::StackPanel strip;
+        strip.Orientation(wuxc::Orientation::Horizontal);
+        strip.Width(stripWidth);
+        strip.Height(buttonHeight);
+        wuxma::EntranceThemeTransition entrance;
+        entrance.FromHorizontalOffset(openLeft ? 12.0 : -12.0);
+        entrance.IsStaggeringEnabled(true);
+        strip.ChildrenTransitions().Append(entrance);
+        for (const auto& item : snapshot.items) {
+            wuxc::Button button;
+            button.Width(anchorWidth);
+            button.Height(buttonHeight);
+            button.MinWidth(0);
+            button.MinHeight(0);
+            button.Padding(wux::ThicknessHelper::FromUniformLength(4));
+            button.BorderThickness(wux::ThicknessHelper::FromUniformLength(0));
+            button.Background(MakeBrush(0x01, 0x00, 0x00, 0x00));
+            button.CornerRadius(wux::CornerRadiusHelper::FromUniformRadius(8));
+            wuxa::AutomationProperties::SetAutomationId(
+                button, L"TaskbarWidgetsAppGroupExpandedItem_" + item.itemId);
+            wuxa::AutomationProperties::SetName(button, item.label);
+            button.Content(MakeAppGroupFlyoutIcon(item));
+
+            const std::wstring stableItemId = item.itemId;
+            const std::wstring stableAppId = item.appId;
+            button.Click([instanceId, stableItemId, stableAppId](
+                             auto const&, wux::RoutedEventArgs const&) {
+                const bool invoked = !stableAppId.empty() &&
+                                     InvokeGroupedTaskbarApp(stableAppId);
+                if (!invoked) {
+                    WriteTaskbarFolderMemberCommand(
+                        L"taskbarFolderLaunch", instanceId, stableItemId);
+                }
+                HideAppGroupHoverStrip();
+            });
+            wuxc::ToolTipService::SetToolTip(
+                button, winrt::box_value(L"Right-click to remove from folder"));
+            wuxc::MenuFlyout contextMenu;
+            wuxc::MenuFlyoutItem removeItem;
+            removeItem.Text(L"Remove from folder");
+            removeItem.Click(
+                [instanceId, stableItemId](auto const&, auto const&) {
+                    WriteTaskbarFolderMemberCommand(
+                        L"taskbarFolderRemove", instanceId, stableItemId);
+                    HideAppGroupHoverStrip();
+                });
+            contextMenu.Items().Append(removeItem);
+            contextMenu.Opened([](auto const&, auto const&) {
+                g_pointerInsideAppGroupHoverPopup = true;
+                if (g_appGroupHoverCloseTimer) {
+                    g_appGroupHoverCloseTimer.Stop();
+                }
+            });
+            contextMenu.Closed([](auto const&, auto const&) {
+                g_pointerInsideAppGroupHoverPopup = false;
+                ScheduleHideAppGroupHoverStrip();
+            });
+            button.ContextFlyout(contextMenu);
+            strip.Children().Append(button);
+        }
+        shell.Child(strip);
+        shell.PointerEntered([](auto const&, auto const&) {
+            g_pointerInsideAppGroupHoverPopup = true;
+            if (g_appGroupHoverCloseTimer) {
+                g_appGroupHoverCloseTimer.Stop();
+            }
+        });
+        shell.PointerExited([](auto const&, auto const&) {
+            g_pointerInsideAppGroupHoverPopup = false;
+            ScheduleHideAppGroupHoverStrip();
+        });
+
+        ShiftNativeTaskbarButtonsForFolderExpansion(
+            anchor, std::max(0.0, stripWidth - anchorWidth), openLeft);
+
+        const double popupLeft =
+            openLeft ? anchorPoint.X - (stripWidth - anchorWidth)
+                     : anchorPoint.X;
+        const double popupTop =
+            anchorPoint.Y +
+            std::max(0.0, (anchorElement.ActualHeight() - buttonHeight) / 2.0);
+
+        wuxcp::Popup popup;
+        popup.XamlRoot(anchorElement.XamlRoot());
+        popup.IsLightDismissEnabled(false);
+        popup.HorizontalOffset(popupLeft);
+        popup.VerticalOffset(popupTop);
+        popup.Child(shell);
+        g_appGroupHoverPopup = popup;
+        popup.IsOpen(true);
+        if (hasTaskbarRectangle) {
+            g_appGroupHoverScreenRectangle.left =
+                taskbarRectangle.left +
+                static_cast<LONG>(std::floor(popupLeft * scale));
+            g_appGroupHoverScreenRectangle.top =
+                taskbarRectangle.top +
+                static_cast<LONG>(std::floor(popupTop * scale));
+            g_appGroupHoverScreenRectangle.right =
+                g_appGroupHoverScreenRectangle.left +
+                static_cast<LONG>(std::ceil(stripWidth * scale));
+            g_appGroupHoverScreenRectangle.bottom =
+                g_appGroupHoverScreenRectangle.top +
+                static_cast<LONG>(std::ceil(buttonHeight * scale));
+            g_appGroupHoverScreenRectangleValid = true;
+        }
+        Wh_Log(L"App group expanded horizontally to the %s with %u items",
+               openLeft ? L"left" : L"right",
+               static_cast<unsigned>(snapshot.items.size()));
+        return true;
+    } catch (const winrt::hresult_error& error) {
+        Wh_Log(L"App group hover strip failed: 0x%08X %s",
+               static_cast<unsigned>(error.code().value),
+               error.message().c_str());
+    } catch (...) {
+        Wh_Log(L"App group hover strip failed with an unknown error");
+    }
+    HideAppGroupHoverStrip();
+    return false;
+}
+
+bool ShowAppGroupFlyout(const wux::UIElement& anchor,
+                        const std::wstring& instanceId) {
+    if (!anchor || instanceId.empty()) {
+        return false;
+    }
+    HideDynamicWidgetPopup();
+    HideAppGroupFlyout();
+    try {
+        const AppGroupSnapshot snapshot = ReadAppGroupSnapshot(instanceId);
+        const size_t itemCount = snapshot.items.size();
+        const int columns = static_cast<int>(
+            std::max<size_t>(1, std::min<size_t>(3, itemCount)));
+        const int rows = static_cast<int>(
+            std::max<size_t>(1, (itemCount + columns - 1) / columns));
+        const double contentWidth = std::max(196.0, columns * 78.0 + 20.0);
+
+        wuxc::Border shell;
+        shell.Width(contentWidth);
+        shell.Padding(wux::ThicknessHelper::FromUniformLength(10));
+        shell.CornerRadius(wux::CornerRadiusHelper::FromUniformRadius(14));
+        shell.Background(MakeBrush(0xFA, 0x08, 0x12, 0x20));
+        shell.BorderBrush(MakeBrush(0x90, 0x38, 0xBD, 0xF8));
+        shell.BorderThickness(wux::ThicknessHelper::FromUniformLength(1));
+
+        wuxc::StackPanel content;
+        content.Width(contentWidth - 20.0);
+        content.Spacing(8);
+
+        auto title = MakeText(snapshot.groupName.c_str(), 13, 0xFF);
+        title.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
+        title.HorizontalAlignment(wux::HorizontalAlignment::Left);
+        title.TextAlignment(wux::TextAlignment::Left);
+        content.Children().Append(title);
+
+        std::wstring summary = itemCount == 0
+                                   ? L"Add .lnk or .exe targets in Settings"
+                                   : std::to_wstring(itemCount) +
+                                         (itemCount == 1 ? L" application"
+                                                         : L" applications");
+        auto subtitle = MakeText(summary.c_str(), 9, 0xB8);
+        subtitle.HorizontalAlignment(wux::HorizontalAlignment::Left);
+        subtitle.TextAlignment(wux::TextAlignment::Left);
+        content.Children().Append(subtitle);
+
+        wuxc::Flyout popup;
+        wuxc::Grid itemGrid;
+        itemGrid.Width(contentWidth - 20.0);
+        for (int column = 0; column < columns; ++column) {
+            wuxc::ColumnDefinition definition;
+            definition.Width(wux::GridLengthHelper::FromPixels(78));
+            itemGrid.ColumnDefinitions().Append(definition);
+        }
+        for (int row = 0; row < rows; ++row) {
+            wuxc::RowDefinition definition;
+            definition.Height(wux::GridLengthHelper::FromPixels(68));
+            itemGrid.RowDefinitions().Append(definition);
+        }
+
+        wuxc::Button firstButton{nullptr};
+        for (size_t index = 0; index < itemCount; ++index) {
+            const auto& item = snapshot.items[index];
+            wuxc::Button button;
+            button.Name(L"TaskbarWidgetsAppGroupItemButton");
+            button.Width(72);
+            button.Height(64);
+            button.MinWidth(0);
+            button.MinHeight(0);
+            button.Padding(wux::ThicknessHelper::FromLengths(4, 4, 4, 3));
+            button.Margin(wux::ThicknessHelper::FromUniformLength(2));
+            button.BorderThickness(wux::ThicknessHelper::FromUniformLength(0));
+            button.Background(MakeBrush(0x38, 0x47, 0x5D, 0x75));
+            button.CornerRadius(wux::CornerRadiusHelper::FromUniformRadius(8));
+            wuxa::AutomationProperties::SetAutomationId(
+                button, L"TaskbarWidgetsAppGroupItem_" + item.itemId);
+            wuxa::AutomationProperties::SetName(button, item.label);
+
+            wuxc::StackPanel tile;
+            tile.Spacing(3);
+            tile.HorizontalAlignment(wux::HorizontalAlignment::Center);
+            tile.Children().Append(MakeAppGroupFlyoutIcon(item));
+            auto label = MakeText(item.label.c_str(), 9, 0xF0);
+            label.Width(62);
+            label.TextAlignment(wux::TextAlignment::Center);
+            label.TextTrimming(wux::TextTrimming::CharacterEllipsis);
+            label.TextWrapping(wux::TextWrapping::NoWrap);
+            tile.Children().Append(label);
+            button.Content(tile);
+
+            const std::wstring stableItemId = item.itemId;
+            button.Click([popup, instanceId, stableItemId](
+                             auto const&, wux::RoutedEventArgs const&) {
+                WriteTaskbarFolderMemberCommand(
+                    L"taskbarFolderLaunch", instanceId, stableItemId);
+                popup.Hide();
+            });
+            wuxc::Grid::SetColumn(button, static_cast<int>(index % columns));
+            wuxc::Grid::SetRow(button, static_cast<int>(index / columns));
+            itemGrid.Children().Append(button);
+            if (!firstButton) {
+                firstButton = button;
+            }
+        }
+        if (itemCount > 0) {
+            content.Children().Append(itemGrid);
+        }
+
+        wuxc::Button settingsButton;
+        settingsButton.Name(L"TaskbarWidgetsAppGroupSettingsButton");
+        settingsButton.Height(32);
+        settingsButton.MinHeight(0);
+        settingsButton.HorizontalAlignment(wux::HorizontalAlignment::Stretch);
+        settingsButton.Content(winrt::box_value(
+            winrt::hstring(itemCount == 0 ? L"Configure group"
+                                          : L"Group settings")));
+        wuxa::AutomationProperties::SetAutomationId(
+            settingsButton, L"TaskbarWidgetsAppGroupSettingsButton");
+        settingsButton.Click([popup](auto const&, wux::RoutedEventArgs const&) {
+            WriteTaskbarWidgetsCommand(L"openSettings");
+            popup.Hide();
+        });
+        content.Children().Append(settingsButton);
+        shell.Child(content);
+        popup.Content(shell);
+
+        HWND taskbar = FindCurrentProcessTaskbarWindow();
+        RECT taskbarRect{};
+        RECT monitorRect{};
+        bool taskbarAtBottom = true;
+        if (taskbar && GetWindowRect(taskbar, &taskbarRect)) {
+            HMONITOR monitor =
+                MonitorFromWindow(taskbar, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO monitorInfo{sizeof(monitorInfo)};
+            if (GetMonitorInfo(monitor, &monitorInfo)) {
+                monitorRect = monitorInfo.rcMonitor;
+                taskbarAtBottom =
+                    taskbarRect.top >= monitorRect.top +
+                        (monitorRect.bottom - monitorRect.top) / 2;
+            }
+        }
+        popup.Placement(taskbarAtBottom ? wuxcp::FlyoutPlacementMode::Top
+                                        : wuxcp::FlyoutPlacementMode::Bottom);
+        g_appGroupFlyout = popup;
+        popup.ShowAt(anchor.as<wux::FrameworkElement>());
+        if (firstButton) {
+            firstButton.Focus(wux::FocusState::Programmatic);
+        } else {
+            settingsButton.Focus(wux::FocusState::Programmatic);
+        }
+        Wh_Log(L"App group flyout opened for %s with %u items",
+               instanceId.c_str(), static_cast<unsigned>(itemCount));
+        return true;
+    } catch (const winrt::hresult_error& error) {
+        Wh_Log(L"App group flyout failed: 0x%08X %s",
+               static_cast<unsigned>(error.code().value),
+               error.message().c_str());
+    } catch (...) {
+        Wh_Log(L"App group flyout failed with an unknown error");
+    }
+    HideAppGroupFlyout();
+    return false;
+}
+
 void UpdateDynamicWidgetPanel(wux::UIElement const& root,
                               const WidgetInstanceRuntime& instance) {
     auto definition = FindDynamicWidget(instance.designId);
@@ -7163,7 +8732,8 @@ void UpdateDynamicWidgetPanel(wux::UIElement const& root,
         auto context = ReadDynamicWidgetContext(instance);
         auto compact = BuildDynamicElement(definition->layout, context, &instance);
         if (_wcsicmp(definition->renderer.c_str(), L"native") == 0 &&
-            definition->expandedLayout) {
+            definition->expandedLayout &&
+            _wcsicmp(definition->activation.c_str(), L"manual") != 0) {
             wuxc::Button button;
             button.Name(L"TaskbarWidgetsNativeExpandButton");
             button.Width(definition->width);
@@ -7746,7 +9316,7 @@ void SetExpandedMode(wux::UIElement const& root, bool expanded) {
         return;
     }
 
-    if (expanded && GetAntigravityProjectTitles().size() <= 1) {
+    if (expanded && GetCodexIdeProjectTitles().size() <= 1) {
         expanded = false;
     }
 
@@ -7782,6 +9352,10 @@ void UpdateTaskbarWidgetsWidgetRoot(wux::UIElement const& root,
     SetNamedVisibility(root, L"TaskbarWidgetsParkingLotPanel",
                        isParkingLot ? wux::Visibility::Visible
                                     : wux::Visibility::Collapsed);
+    const bool isAppGroup = activeDesign == L"app-group";
+    SetNamedVisibility(root, L"TaskbarWidgetsAppGroupButton",
+                       isAppGroup ? wux::Visibility::Visible
+                                  : wux::Visibility::Collapsed);
     bool isDynamic = FindDynamicWidget(activeDesign) != nullptr;
     SetNamedVisibility(root, L"TaskbarWidgetsDynamicPanel",
                        isDynamic ? wux::Visibility::Visible
@@ -7795,6 +9369,31 @@ void UpdateTaskbarWidgetsWidgetRoot(wux::UIElement const& root,
         SetNamedVisibility(root, L"TaskbarWidgetsMediaPanel", wux::Visibility::Collapsed);
         SetNamedVisibility(root, L"TaskbarWidgetsSteamPanel", wux::Visibility::Collapsed);
         UpdateDynamicWidgetPanel(root, instance);
+        return;
+    }
+    if (isAppGroup) {
+        if (rootElement) {
+            rootElement.Width(52);
+            rootElement.Height(40);
+            rootElement.Margin(wux::ThicknessHelper::FromLengths(4, 0, 4, 0));
+        }
+        SetNamedVisibility(root, L"TaskbarWidgetsSystemPanel",
+                           wux::Visibility::Collapsed);
+        SetNamedVisibility(root, L"TaskbarWidgetsCompactPanel",
+                           wux::Visibility::Collapsed);
+        SetNamedVisibility(root, L"TaskbarWidgetsExpandedPanel",
+                           wux::Visibility::Collapsed);
+        SetNamedVisibility(root, L"TaskbarWidgetsWeatherPanel",
+                           wux::Visibility::Collapsed);
+        SetNamedVisibility(root, L"TaskbarWidgetsDiscordPanel",
+                           wux::Visibility::Collapsed);
+        SetNamedVisibility(root, L"TaskbarWidgetsMediaPanel",
+                           wux::Visibility::Collapsed);
+        SetNamedVisibility(root, L"TaskbarWidgetsSteamPanel",
+                           wux::Visibility::Collapsed);
+        SetNamedVisibility(root, L"TaskbarWidgetsDynamicPanel",
+                           wux::Visibility::Collapsed);
+        RefreshAppGroupPanel(root);
         return;
     }
     if (isParkingLot) {
@@ -7824,17 +9423,13 @@ void UpdateTaskbarWidgetsWidgetRoot(wux::UIElement const& root,
     }
     bool isSystemMetric = activeDesign == L"system-cpu" ||
                           activeDesign == L"system-storage" ||
+                          activeDesign == L"system-disk-usage" ||
                           activeDesign == L"system-network" ||
                           activeDesign == L"system-memory";
     SetNamedVisibility(root, L"TaskbarWidgetsSystemPanel",
                        isSystemMetric ? wux::Visibility::Visible
                                       : wux::Visibility::Collapsed);
     if (isSystemMetric) {
-        if (rootElement) {
-            rootElement.Width(SystemMetricWidgetWidth(activeDesign));
-            rootElement.Height(24);
-            rootElement.Margin(wux::ThicknessHelper::FromLengths(0, 0, 0, 0));
-        }
         SetNamedVisibility(root, L"TaskbarWidgetsCompactPanel", wux::Visibility::Collapsed);
         SetNamedVisibility(root, L"TaskbarWidgetsExpandedPanel", wux::Visibility::Collapsed);
         SetNamedVisibility(root, L"TaskbarWidgetsWeatherPanel", wux::Visibility::Collapsed);
@@ -8079,7 +9674,7 @@ void UpdateTaskbarWidgetsWidgetRoot(wux::UIElement const& root,
     }
 
     if (activeDesign == L"weather-static") {
-        WeatherSnapshot weather = ReadWeatherSnapshot();
+        WeatherSnapshot weather = ReadWeatherSnapshot(instance);
         auto rootElement = root.try_as<wux::FrameworkElement>();
         if (rootElement) {
             rootElement.Width(240);
@@ -8099,20 +9694,26 @@ void UpdateTaskbarWidgetsWidgetRoot(wux::UIElement const& root,
         SetNamedVisibility(root, L"TaskbarWidgetsSteamPanel",
                            wux::Visibility::Collapsed);
 
+        const bool showClock = instance.weatherClock != L"hidden";
+        SetNamedVisibility(root, L"TaskbarWidgetsWeatherCondition",
+                           showClock ? wux::Visibility::Visible : wux::Visibility::Collapsed);
+        if (auto city = FindNamedFrameworkElement(root, L"TaskbarWidgetsWeatherCity")) {
+            wuxc::Grid::SetRowSpan(city, showClock ? 1 : 2);
+        }
         if (!weather.loaded) {
-            SetNamedText(root, L"TaskbarWidgetsWeatherCity", L"Izmir");
-            SetNamedText(root, L"TaskbarWidgetsWeatherCondition", L"--:-- • --/--");
+            SetNamedText(root, L"TaskbarWidgetsWeatherCity", instance.weatherCity);
+            SetNamedText(root, L"TaskbarWidgetsWeatherCondition", L"");
             SetNamedText(root, L"TaskbarWidgetsWeatherTemp", L"--\x00B0");
             SetNamedImageSource(root, L"TaskbarWidgetsWeatherIcon",
-                                L"weather\\rain.png");
+                                L"weather\\cloud.png");
             return;
         }
 
         SetNamedText(root, L"TaskbarWidgetsWeatherCity", weather.location);
         SetNamedText(root, L"TaskbarWidgetsWeatherCondition",
-                     FormatWeatherDate(weather.updatedAtUnix));
+                     FormatWeatherDate(weather.updatedAtUnix, instance.weatherClock));
         SetNamedText(root, L"TaskbarWidgetsWeatherTemp",
-                     FormatTemperature(weather.temperature));
+                     taskbar_widgets::FormatWeatherTemperature(weather.temperature, instance.weatherFahrenheit));
         SetNamedImageSource(root, L"TaskbarWidgetsWeatherIcon",
                             WeatherIconAsset(weather.weatherCode));
         return;
@@ -8133,7 +9734,7 @@ void UpdateTaskbarWidgetsWidgetRoot(wux::UIElement const& root,
                            wux::Visibility::Visible);
         SetNamedVisibility(root, L"TaskbarWidgetsExpandedPanel",
                            wux::Visibility::Collapsed);
-        SetNamedText(root, L"TaskbarWidgetsTitle", L"Antigravity");
+        SetNamedText(root, L"TaskbarWidgetsTitle", L"Codex");
         SetRateLimitProgressVisual(root, -1);
         SetTaskStateVisual(root, L"IDLE", L"IDLE");
         UpdateExpandedTaskRows(root, {}, L"IDLE", L"IDLE");
@@ -8144,7 +9745,7 @@ void UpdateTaskbarWidgetsWidgetRoot(wux::UIElement const& root,
         return;
     }
 
-    std::vector<std::wstring> antigravityTitles = GetAntigravityProjectTitles();
+    std::vector<std::wstring> ideTitles = GetCodexIdeProjectTitles();
     if (auto codexRoot = root.try_as<wux::FrameworkElement>()) {
         codexRoot.Width(184);
         codexRoot.Height(36);
@@ -8154,21 +9755,25 @@ void UpdateTaskbarWidgetsWidgetRoot(wux::UIElement const& root,
     SetNamedVisibility(root, L"TaskbarWidgetsExpandedPanel",
                        wux::Visibility::Collapsed);
 
-    if (!antigravityTitles.empty()) {
+    if (!snapshot.taskProject.empty()) {
+        SetNamedText(root, L"TaskbarWidgetsTitle", snapshot.taskProject);
+    } else if (!snapshot.taskSource.empty()) {
+        SetNamedText(root, L"TaskbarWidgetsTitle", snapshot.taskSource);
+    } else if (!ideTitles.empty()) {
         uint32_t titleIndex = 0;
-        if (antigravityTitles.size() > 1) {
+        if (ideTitles.size() > 1) {
             titleIndex = static_cast<uint32_t>(
-                (CurrentUnixTime() / 5) % antigravityTitles.size());
+                (CurrentUnixTime() / 5) % ideTitles.size());
         }
 
         SetNamedText(root, L"TaskbarWidgetsTitle",
-                     antigravityTitles[titleIndex]);
+                      ideTitles[titleIndex]);
     } else {
-        SetNamedText(root, L"TaskbarWidgetsTitle", L"Antigravity");
+        SetNamedText(root, L"TaskbarWidgetsTitle", L"Codex");
     }
 
     SetTaskStateVisual(root, snapshot.taskState, snapshot.taskLabel);
-    UpdateExpandedTaskRows(root, antigravityTitles, snapshot.taskState,
+    UpdateExpandedTaskRows(root, ideTitles, snapshot.taskState,
                            snapshot.taskLabel);
     SetRateLimitProgressVisual(root, snapshot.primaryUsedPercent);
 
@@ -8273,6 +9878,9 @@ double WidgetDesignWidth(const std::wstring& designId) {
     if (designId == L"parking-lot") {
         return 64.0;
     }
+    if (designId == L"app-group") {
+        return 52.0;
+    }
     if (designId == L"weather-static") {
         return 240.0;
     }
@@ -8284,7 +9892,8 @@ double WidgetDesignHeight(const std::wstring& designId) {
         return dynamic->height;
     }
     if (designId.rfind(L"system-", 0) == 0) {
-        return 24.0;
+        return ReadSystemMetricWidgetSettings(designId).displayMode == L"text"
+            ? SystemMetricTextRowHeight() * 2.0 : 24.0;
     }
     if (designId == L"media-player" ||
         designId == L"steam-download") {
@@ -8297,6 +9906,9 @@ double WidgetDesignHeight(const std::wstring& designId) {
     }
     if (designId == L"parking-lot") {
         return 32.0;
+    }
+    if (designId == L"app-group") {
+        return 40.0;
     }
     return 36.0;
 }
@@ -8568,6 +10180,1322 @@ wux::DependencyObject FindTaskbarVisualRoot(
     return current;
 }
 
+struct HiddenTaskbarAppButton {
+    winrt::weak_ref<wux::FrameworkElement> element;
+    wuxm::ImageSource iconSource{nullptr};
+    double width{};
+    double minWidth{};
+    double maxWidth{};
+    double opacity{};
+    wux::Thickness margin{};
+    bool hitTestVisible{};
+    wuxc::ContentControl contentControl{nullptr};
+    wf::IInspectable originalContent{nullptr};
+    wuxcp::Popup anchorPopup{nullptr};
+    bool folderAnchor{};
+    winrt::event_token pointerEntered{};
+    winrt::event_token pointerExited{};
+    winrt::event_token layoutUpdated{};
+};
+
+thread_local std::unordered_map<std::wstring, HiddenTaskbarAppButton>
+    g_hiddenTaskbarAppButtons;
+thread_local wux::DispatcherTimer g_taskbarFolderAnchorPositionTimer{nullptr};
+
+struct ObservedTaskbarAppButton {
+    InstanceHandle handle{};
+    winrt::weak_ref<wux::FrameworkElement> element;
+    HWND taskbar{};
+    winrt::event_token pointerPressed{};
+    winrt::event_token pointerMoved{};
+    winrt::event_token pointerReleased{};
+    winrt::event_token pointerCaptureLost{};
+};
+
+thread_local std::vector<ObservedTaskbarAppButton>
+    g_observedTaskbarAppButtons;
+
+struct ShiftedNativeTaskbarButton {
+    winrt::weak_ref<wux::FrameworkElement> element;
+    wuxm::Transform originalTransform{nullptr};
+    wuxm::TranslateTransform shiftTransform{nullptr};
+    double targetOffset{};
+};
+
+thread_local std::vector<ShiftedNativeTaskbarButton>
+    g_shiftedNativeTaskbarButtons;
+thread_local wux::DispatcherTimer g_nativeTaskbarShiftTimer{nullptr};
+thread_local std::chrono::steady_clock::time_point
+    g_nativeTaskbarShiftStarted;
+
+void RestoreShiftedNativeTaskbarButtons() {
+    if (g_nativeTaskbarShiftTimer) {
+        g_nativeTaskbarShiftTimer.Stop();
+    }
+    for (auto& shifted : g_shiftedNativeTaskbarButtons) {
+        if (auto element = shifted.element.get()) {
+            try {
+                element.RenderTransform(shifted.originalTransform);
+            } catch (...) {
+            }
+        }
+    }
+    g_shiftedNativeTaskbarButtons.clear();
+}
+
+void ShiftNativeTaskbarButtonsForFolderExpansion(
+    const wux::UIElement& anchor, double extraWidth, bool openLeft) {
+    RestoreShiftedNativeTaskbarButtons();
+    if (!anchor || extraWidth <= 0.0) {
+        return;
+    }
+    auto anchorElement = anchor.try_as<wux::FrameworkElement>();
+    if (!anchorElement) {
+        return;
+    }
+    try {
+        const auto anchorRoot = anchorElement.XamlRoot();
+        const auto anchorPoint =
+            anchorElement.TransformToVisual(nullptr).TransformPoint({0, 0});
+        const auto anchorAbi = winrt::get_abi(anchorElement);
+        const double targetOffset = openLeft ? -extraWidth : extraWidth;
+
+        for (const auto& observed : g_observedTaskbarAppButtons) {
+            auto element = observed.element.get();
+            if (!element || winrt::get_abi(element) == anchorAbi ||
+                element.ActualWidth() < 10.0 || element.Opacity() < 0.01 ||
+                !element.IsHitTestVisible()) {
+                continue;
+            }
+            if (winrt::get_abi(element.XamlRoot()) != winrt::get_abi(anchorRoot)) {
+                continue;
+            }
+            const auto point =
+                element.TransformToVisual(nullptr).TransformPoint({0, 0});
+            if (std::abs(point.Y - anchorPoint.Y) > 8.0) {
+                continue;
+            }
+            const bool onExpansionSide =
+                openLeft ? point.X < anchorPoint.X : point.X > anchorPoint.X;
+            if (!onExpansionSide) {
+                continue;
+            }
+
+            auto original = element.RenderTransform();
+            wuxm::TransformGroup group;
+            if (original) {
+                group.Children().Append(original);
+            }
+            wuxm::TranslateTransform shift;
+            shift.X(0.0);
+            group.Children().Append(shift);
+            element.RenderTransform(group);
+            g_shiftedNativeTaskbarButtons.push_back({
+                winrt::make_weak(element), original, shift, targetOffset});
+        }
+
+        if (g_shiftedNativeTaskbarButtons.empty()) {
+            return;
+        }
+        if (!g_nativeTaskbarShiftTimer) {
+            wux::DispatcherTimer timer;
+            timer.Interval(std::chrono::milliseconds(16));
+            timer.Tick([](auto const& sender, auto const&) {
+                constexpr double durationMs = 170.0;
+                const double elapsed = static_cast<double>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() -
+                        g_nativeTaskbarShiftStarted)
+                        .count());
+                const double progress = std::clamp(elapsed / durationMs, 0.0, 1.0);
+                const double eased = 1.0 - std::pow(1.0 - progress, 3.0);
+                for (auto& shifted : g_shiftedNativeTaskbarButtons) {
+                    if (shifted.shiftTransform) {
+                        shifted.shiftTransform.X(shifted.targetOffset * eased);
+                    }
+                }
+                if (progress >= 1.0) {
+                    sender.template as<wux::DispatcherTimer>().Stop();
+                }
+            });
+            g_nativeTaskbarShiftTimer = timer;
+        }
+        g_nativeTaskbarShiftStarted = std::chrono::steady_clock::now();
+        g_nativeTaskbarShiftTimer.Stop();
+        g_nativeTaskbarShiftTimer.Start();
+        Wh_Log(L"Taskbar folder shifted %u neighboring buttons by %.1f px",
+               static_cast<unsigned>(g_shiftedNativeTaskbarButtons.size()),
+               targetOffset);
+    } catch (const winrt::hresult_error& error) {
+        Wh_Log(L"Taskbar folder neighbor shift failed: 0x%08X %s",
+               static_cast<unsigned>(error.code().value),
+               error.message().c_str());
+        RestoreShiftedNativeTaskbarButtons();
+    } catch (...) {
+        Wh_Log(L"Taskbar folder neighbor shift failed with an unknown error");
+        RestoreShiftedNativeTaskbarButtons();
+    }
+}
+
+void TryHideObservedTaskbarAppButton(
+    const wux::FrameworkElement& element);
+void RestoreHiddenTaskbarButton(HiddenTaskbarAppButton& hidden);
+void ValidateTaskbarFolderLeasesFailOpen();
+bool InvokeGroupedTaskbarApp(const std::wstring& appId);
+
+void ObserveTaskbarAppButton(InstanceHandle handle,
+                             const wux::FrameworkElement& element) {
+    if (!g_taskbarFoldersRuntimeEnabled || !handle || !element) {
+        return;
+    }
+    auto existing = std::find_if(
+        g_observedTaskbarAppButtons.begin(),
+        g_observedTaskbarAppButtons.end(),
+        [handle](const auto& candidate) { return candidate.handle == handle; });
+    if (existing == g_observedTaskbarAppButtons.end()) {
+        ObservedTaskbarAppButton observed{
+            handle, winrt::make_weak(element),
+            FindCurrentProcessTaskbarWindow()};
+        // Grouping is handled exclusively by the low-level mouse gesture
+        // state machine. XAML PointerReleased also observes our synthetic
+        // native-drag recovery input, so attaching a second gesture path here
+        // can commit a folder while the physical button is still held.
+        g_observedTaskbarAppButtons.push_back(std::move(observed));
+        g_taskbarUiaRefreshRequested = true;
+        if (HANDLE refreshEvent = g_refreshRequestEvent.load()) {
+            SetEvent(refreshEvent);
+        }
+    }
+    try {
+        auto dispatcher = element.Dispatcher();
+        if (dispatcher) {
+            auto action = dispatcher.RunAsync(
+                wuc::CoreDispatcherPriority::Low,
+                wuc::DispatchedHandler([element]() {
+                    TryHideObservedTaskbarAppButton(element);
+                    ValidateTaskbarFolderLeasesFailOpen();
+                }));
+            (void)action;
+        }
+    } catch (...) {
+    }
+}
+
+void DetachObservedTaskbarAppButton(ObservedTaskbarAppButton& observed) {
+    auto element = observed.element.get();
+    if (!element) {
+        return;
+    }
+    try {
+        if (observed.pointerPressed.value) {
+            element.PointerPressed(observed.pointerPressed);
+        }
+        if (observed.pointerMoved.value) {
+            element.PointerMoved(observed.pointerMoved);
+        }
+        if (observed.pointerReleased.value) {
+            element.PointerReleased(observed.pointerReleased);
+        }
+        if (observed.pointerCaptureLost.value) {
+            element.PointerCaptureLost(observed.pointerCaptureLost);
+        }
+    } catch (...) {
+    }
+}
+
+void ForgetTaskbarAppButton(InstanceHandle handle) {
+    if (!g_taskbarFoldersRuntimeEnabled) {
+        return;
+    }
+    for (auto& candidate : g_observedTaskbarAppButtons) {
+        if (candidate.handle == handle) {
+            DetachObservedTaskbarAppButton(candidate);
+        }
+    }
+    std::erase_if(g_observedTaskbarAppButtons,
+                  [handle](const auto& candidate) {
+                      return candidate.handle == handle ||
+                             !candidate.element.get();
+                  });
+    g_taskbarUiaRefreshRequested = true;
+    if (HANDLE refreshEvent = g_refreshRequestEvent.load()) {
+        SetEvent(refreshEvent);
+    }
+}
+
+std::wstring NormalizedAppId(std::wstring value) {
+    std::transform(value.begin(), value.end(), value.begin(), [](wchar_t ch) {
+        return static_cast<wchar_t>(towlower(ch));
+    });
+    return value;
+}
+
+std::wstring HiddenTaskbarButtonKey(HWND taskbar, const std::wstring& appId) {
+    return std::to_wstring(reinterpret_cast<uintptr_t>(taskbar)) + L"|" +
+           NormalizedAppId(appId);
+}
+
+bool GetTaskbarElementScreenRectangle(
+    const wux::FrameworkElement& element,
+    HWND taskbar,
+    RECT& rectangle) {
+    if (!element || !taskbar) {
+        return false;
+    }
+    RECT taskbarRectangle{};
+    if (!GetWindowRect(taskbar, &taskbarRectangle)) {
+        return false;
+    }
+    try {
+        const auto point = element.TransformToVisual(nullptr).TransformPoint({0, 0});
+        const double scale =
+            static_cast<double>(GetDpiForWindow(taskbar)) / 96.0;
+        const double width = element.ActualWidth();
+        const double height = element.ActualHeight();
+        if (width <= 0.0 || height <= 0.0) {
+            return false;
+        }
+        rectangle.left = taskbarRectangle.left +
+                         static_cast<LONG>(std::lround(point.X * scale));
+        rectangle.top = taskbarRectangle.top +
+                        static_cast<LONG>(std::lround(point.Y * scale));
+        rectangle.right = rectangle.left +
+                          static_cast<LONG>(std::lround(width * scale));
+        rectangle.bottom = rectangle.top +
+                           static_cast<LONG>(std::lround(height * scale));
+        return rectangle.right > rectangle.left &&
+               rectangle.bottom > rectangle.top;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool CollectTaskbarButtonElements(
+    const wux::DependencyObject& node,
+    std::vector<wux::FrameworkElement>& elements) {
+    if (!node) {
+        return true;
+    }
+    try {
+        if (auto element = node.try_as<wux::FrameworkElement>()) {
+            const auto runtimeClass = winrt::get_class_name(node);
+            const double width = element.ActualWidth();
+            const double height = element.ActualHeight();
+            const bool taskListIdentity =
+                runtimeClass == L"Taskbar.TaskListButton" ||
+                element.Name() == L"TaskListButton";
+            const bool taskbarButtonGeometry =
+                width >= 40.0 && width <= 56.0 &&
+                height >= 40.0 && height <= 52.0;
+            if (taskListIdentity || taskbarButtonGeometry) {
+                elements.push_back(element);
+            }
+        }
+        const int childCount = wuxm::VisualTreeHelper::GetChildrenCount(node);
+        for (int index = 0; index < childCount; ++index) {
+            if (!CollectTaskbarButtonElements(
+                    wuxm::VisualTreeHelper::GetChild(node, index), elements)) {
+                return false;
+            }
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+wuxm::ImageSource FindTaskbarButtonIconSourcePass(
+    const wux::DependencyObject& node,
+    bool namedIconOnly) {
+    if (!node) {
+        return nullptr;
+    }
+    try {
+        if (auto image = node.try_as<wuxc::Image>()) {
+            auto element = image.try_as<wux::FrameworkElement>();
+            if (element && image.Source()) {
+                if (element.Name() == L"Icon") {
+                    return image.Source();
+                }
+                const double width = element.ActualWidth();
+                const double height = element.ActualHeight();
+                if (!namedIconOnly && width >= 18.0 && width <= 40.0 &&
+                    height >= 18.0 && height <= 40.0 &&
+                    std::abs(width - height) <= 4.0) {
+                    return image.Source();
+                }
+            }
+        }
+        const int childCount = wuxm::VisualTreeHelper::GetChildrenCount(node);
+        for (int index = 0; index < childCount; ++index) {
+            auto source = FindTaskbarButtonIconSourcePass(
+                wuxm::VisualTreeHelper::GetChild(node, index), namedIconOnly);
+            if (source) {
+                return source;
+            }
+        }
+    } catch (...) {
+    }
+    return nullptr;
+}
+
+wuxm::ImageSource FindTaskbarButtonIconSource(
+    const wux::DependencyObject& node) {
+    if (auto source = FindTaskbarButtonIconSourcePass(node, true)) {
+        return source;
+    }
+    return FindTaskbarButtonIconSourcePass(node, false);
+}
+
+thread_local wuxcp::Popup g_taskbarFolderDropPreviewPopup{nullptr};
+thread_local winrt::weak_ref<wux::FrameworkElement>
+    g_taskbarFolderDropPreviewTarget;
+thread_local double g_taskbarFolderDropPreviewTargetOpacity = 1.0;
+thread_local wuxcp::Popup g_taskbarFolderDragProxyPopup{nullptr};
+
+std::wstring GetObservedTaskbarAppId(
+    const wux::FrameworkElement& element) {
+    if (!element) {
+        return {};
+    }
+    try {
+        auto peer = wuxap::FrameworkElementAutomationPeer::FromElement(element);
+        if (!peer) {
+            peer = wuxap::FrameworkElementAutomationPeer::CreatePeerForElement(
+                element);
+        }
+        if (!peer) {
+            return {};
+        }
+        const std::wstring automationId = peer.GetAutomationId().c_str();
+        constexpr std::wstring_view prefix = L"Appid: ";
+        if (automationId.size() <= prefix.size() ||
+            _wcsnicmp(automationId.c_str(), prefix.data(), prefix.size()) != 0) {
+            return {};
+        }
+        return automationId.substr(prefix.size());
+    } catch (...) {
+        return {};
+    }
+}
+
+void HideTaskbarFolderGroupPreviewOnCurrentThread() {
+    if (auto target = g_taskbarFolderDropPreviewTarget.get()) {
+        try {
+            target.Opacity(g_taskbarFolderDropPreviewTargetOpacity);
+        } catch (...) {
+        }
+    }
+    if (g_taskbarFolderDropPreviewPopup) {
+        try {
+            g_taskbarFolderDropPreviewPopup.IsOpen(false);
+            g_taskbarFolderDropPreviewPopup.Child(nullptr);
+        } catch (...) {
+        }
+    }
+    g_taskbarFolderDropPreviewPopup = nullptr;
+    g_taskbarFolderDropPreviewTarget = {};
+    g_taskbarFolderDropPreviewTargetOpacity = 1.0;
+}
+
+void HideTaskbarFolderDragProxyOnCurrentThread() {
+    if (g_taskbarFolderDragProxyPopup) {
+        try {
+            g_taskbarFolderDragProxyPopup.IsOpen(false);
+            g_taskbarFolderDragProxyPopup.Child(nullptr);
+        } catch (...) {
+        }
+    }
+    g_taskbarFolderDragProxyPopup = nullptr;
+}
+
+void HideTaskbarFolderDropPreviewOnCurrentThread() {
+    HideTaskbarFolderGroupPreviewOnCurrentThread();
+    HideTaskbarFolderDragProxyOnCurrentThread();
+}
+
+void ShowTaskbarFolderDropPreviewOnCurrentThread(
+    const TaskbarFolderDropPreviewRequest& request) {
+    wux::FrameworkElement sourceElement{nullptr};
+    wux::FrameworkElement targetElement{nullptr};
+    const auto sourceId = NormalizedAppId(request.sourceAppId);
+    const auto targetId = NormalizedAppId(request.targetAppId);
+    double sourceBestScore = std::numeric_limits<double>::max();
+    double targetBestScore = std::numeric_limits<double>::max();
+    RECT taskbarRectangle{};
+    const bool hasTaskbarRectangle = request.targetTaskbar &&
+        GetWindowRect(request.targetTaskbar, &taskbarRectangle);
+    const double targetScale = request.targetTaskbar
+        ? static_cast<double>(GetDpiForWindow(request.targetTaskbar)) / 96.0
+        : 1.0;
+    for (const auto& observed : g_observedTaskbarAppButtons) {
+        auto element = observed.element.get();
+        if (!element) {
+            continue;
+        }
+        const auto appId = NormalizedAppId(GetObservedTaskbarAppId(element));
+        if (appId != sourceId && appId != targetId) {
+            continue;
+        }
+        double score = 0.0;
+        if (hasTaskbarRectangle) {
+            try {
+                const auto elementPoint =
+                    element.TransformToVisual(nullptr).TransformPoint({0, 0});
+                const double expectedX =
+                    (request.targetRectangle.left - taskbarRectangle.left) /
+                    std::max(0.5, targetScale);
+                const double expectedY =
+                    (request.targetRectangle.top - taskbarRectangle.top) /
+                    std::max(0.5, targetScale);
+                score = std::abs(elementPoint.X - expectedX) +
+                        std::abs(elementPoint.Y - expectedY);
+                const auto rootSize = element.XamlRoot().Size();
+                score += std::abs(
+                    rootSize.Width -
+                    (taskbarRectangle.right - taskbarRectangle.left) /
+                        std::max(0.5, targetScale));
+            } catch (...) {
+                score = std::numeric_limits<double>::max();
+            }
+        }
+        if (appId == sourceId && score < sourceBestScore) {
+            sourceBestScore = score;
+            sourceElement = element;
+        }
+        if (appId == targetId && score < targetBestScore) {
+            targetBestScore = score;
+            targetElement = element;
+        }
+    }
+    if (!targetElement) {
+        HideTaskbarFolderDropPreviewOnCurrentThread();
+        return;
+    }
+    try {
+        const auto point =
+            targetElement.TransformToVisual(nullptr).TransformPoint({0, 0});
+        const double width = targetElement.ActualWidth() > 0.0
+                                 ? targetElement.ActualWidth()
+                                 : 44.0;
+        const double height = targetElement.ActualHeight() > 0.0
+                                  ? targetElement.ActualHeight()
+                                  : 48.0;
+        const auto sourceIcon = sourceElement
+                                    ? FindTaskbarButtonIconSource(sourceElement)
+                                    : nullptr;
+        const auto targetIcon = FindTaskbarButtonIconSource(targetElement);
+
+        if (!request.ready) {
+            HideTaskbarFolderGroupPreviewOnCurrentThread();
+            if (!g_taskbarFolderDragProxyPopup) {
+                wuxc::Grid proxy;
+                proxy.Name(L"TaskbarWidgetsTaskbarFolderDragProxy");
+                proxy.Width(width);
+                proxy.Height(height);
+                proxy.IsHitTestVisible(false);
+                if (sourceIcon) {
+                    wuxc::Image image;
+                    image.Width(32);
+                    image.Height(32);
+                    image.Stretch(wuxm::Stretch::Uniform);
+                    image.Source(sourceIcon);
+                    proxy.Children().Append(image);
+                } else {
+                    auto initial = MakeText(
+                        AppGroupItemInitial(request.sourceLabel).c_str(), 14, 0xF4);
+                    initial.HorizontalAlignment(wux::HorizontalAlignment::Center);
+                    initial.VerticalAlignment(wux::VerticalAlignment::Center);
+                    proxy.Children().Append(initial);
+                }
+                wuxcp::Popup popup;
+                popup.XamlRoot(targetElement.XamlRoot());
+                popup.IsLightDismissEnabled(false);
+                popup.IsHitTestVisible(false);
+                popup.Child(proxy);
+                g_taskbarFolderDragProxyPopup = popup;
+                popup.IsOpen(true);
+            }
+            const double scale = request.targetTaskbar
+                ? static_cast<double>(GetDpiForWindow(request.targetTaskbar)) / 96.0
+                : 1.0;
+            const double cursorX = point.X +
+                (request.cursor.x - request.targetRectangle.left) /
+                    std::max(0.5, scale);
+            const double cursorY = point.Y +
+                (request.cursor.y - request.targetRectangle.top) /
+                    std::max(0.5, scale);
+            g_taskbarFolderDragProxyPopup.HorizontalOffset(cursorX - width / 2.0);
+            g_taskbarFolderDragProxyPopup.VerticalOffset(cursorY - height / 2.0);
+            return;
+        }
+
+        HideTaskbarFolderDragProxyOnCurrentThread();
+        HideTaskbarFolderGroupPreviewOnCurrentThread();
+
+        wuxc::Grid overlay;
+        overlay.Name(L"TaskbarWidgetsTaskbarFolderNativeDropPreview");
+        overlay.Width(width);
+        overlay.Height(height);
+        overlay.IsHitTestVisible(false);
+        overlay.Children().Append(MakeTaskbarFolderDropPreviewContent(
+            request, sourceIcon, targetIcon));
+
+        wuxcp::Popup popup;
+        popup.XamlRoot(targetElement.XamlRoot());
+        popup.IsLightDismissEnabled(false);
+        popup.IsHitTestVisible(false);
+        popup.HorizontalOffset(point.X);
+        popup.VerticalOffset(point.Y);
+        popup.Child(overlay);
+
+        g_taskbarFolderDropPreviewTargetOpacity = targetElement.Opacity();
+        g_taskbarFolderDropPreviewTarget = winrt::make_weak(targetElement);
+        targetElement.Opacity(0.001);
+        g_taskbarFolderDropPreviewPopup = popup;
+        popup.IsOpen(true);
+        Wh_Log(L"Native taskbar folder drop preview shown: %s -> %s",
+               request.sourceAppId.c_str(), request.targetAppId.c_str());
+    } catch (...) {
+        HideTaskbarFolderDropPreviewOnCurrentThread();
+    }
+}
+
+bool InstallTaskbarFolderAnchorOverlay(
+    HiddenTaskbarAppButton& lease,
+    const wux::FrameworkElement& element,
+    const AppGroupSnapshot& snapshot) {
+    if (!element || snapshot.items.size() < 2) {
+        return false;
+    }
+    try {
+        const auto anchorPoint =
+            element.TransformToVisual(nullptr).TransformPoint({0, 0});
+        const double width =
+            element.ActualWidth() > 0.0 ? element.ActualWidth() : 44.0;
+        const double height =
+            element.ActualHeight() > 0.0 ? element.ActualHeight() : 48.0;
+
+        // Taskbar.TaskListButton isn't a ContentControl on every Windows 11
+        // build. Keep that native button as the real hit target and draw the
+        // folder in a non-interactive popup over its existing layout slot.
+        wuxc::Grid overlay;
+        overlay.Name(L"TaskbarWidgetsTaskbarFolderOverlay");
+        overlay.Width(width);
+        overlay.Height(height);
+        overlay.IsHitTestVisible(true);
+        overlay.Background(MakeBrush(0x01, 0x00, 0x00, 0x00));
+        overlay.HorizontalAlignment(wux::HorizontalAlignment::Center);
+        overlay.VerticalAlignment(wux::VerticalAlignment::Center);
+        overlay.Children().Append(MakeTaskbarFolderSlotContent(snapshot));
+        overlay.PointerEntered(
+            [element, instanceId = snapshot.instanceId](auto const&, auto const&) {
+                ScheduleShowAppGroupHoverStrip(element, instanceId);
+            });
+        overlay.PointerExited(
+            [](auto const&, auto const&) {
+                ScheduleHideAppGroupHoverStrip();
+            });
+
+        wuxma::EntranceThemeTransition entrance;
+        entrance.FromVerticalOffset(4.0);
+        overlay.Transitions().Append(entrance);
+
+        wuxcp::Popup popup;
+        popup.XamlRoot(element.XamlRoot());
+        popup.IsLightDismissEnabled(false);
+        popup.IsHitTestVisible(true);
+        popup.HorizontalOffset(anchorPoint.X);
+        popup.VerticalOffset(anchorPoint.Y);
+        popup.Child(overlay);
+        overlay.PointerPressed(
+            [element, popup, originalOpacity = lease.opacity](
+                auto const&, wuxi::PointerRoutedEventArgs const& args) {
+                const auto point = args.GetCurrentPoint(nullptr);
+                if (!point.Properties().IsLeftButtonPressed()) {
+                    return;
+                }
+                // Temporarily reveal the real TaskListButton, then replay the
+                // press after this routed event returns. Windows receives a
+                // normal native click/drag, so the entire folder can be moved
+                // through the pinned-icon order.
+                popup.IsOpen(false);
+                element.Opacity(originalOpacity);
+                args.Handled(true);
+                if (auto dispatcher = element.Dispatcher()) {
+                    auto action = dispatcher.RunAsync(
+                        wuc::CoreDispatcherPriority::Low,
+                        wuc::DispatchedHandler([]() {
+                            INPUT input[2]{};
+                            input[0].type = INPUT_MOUSE;
+                            input[0].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+                            input[0].mi.dwExtraInfo = 0x5457464452414752ULL;
+                            input[1].type = INPUT_MOUSE;
+                            input[1].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+                            input[1].mi.dwExtraInfo = 0x5457464452414752ULL;
+                            SendInput(ARRAYSIZE(input), input, sizeof(INPUT));
+                        }));
+                    (void)action;
+                }
+            });
+        popup.IsOpen(true);
+
+        lease.anchorPopup = popup;
+        lease.folderAnchor = true;
+        element.Width(lease.width);
+        element.MinWidth(lease.minWidth);
+        element.MaxWidth(lease.maxWidth);
+        element.Margin(lease.margin);
+        // Opacity doesn't participate in layout, so the original Windows
+        // button keeps its exact slot and pointer/click behavior underneath.
+        element.Opacity(0.001);
+        element.IsHitTestVisible(true);
+        EnsureTaskbarFolderAnchorPositionTimer();
+        return true;
+    } catch (const winrt::hresult_error& error) {
+        Wh_Log(L"Taskbar folder anchor overlay failed: 0x%08X %s",
+               static_cast<unsigned>(error.code().value),
+               error.message().c_str());
+    } catch (...) {
+        Wh_Log(L"Taskbar folder anchor overlay failed with an unknown error");
+    }
+    if (lease.anchorPopup) {
+        try {
+            lease.anchorPopup.IsOpen(false);
+            lease.anchorPopup.Child(nullptr);
+        } catch (...) {
+        }
+        lease.anchorPopup = nullptr;
+    }
+    lease.folderAnchor = false;
+    return false;
+}
+
+void TryHideObservedTaskbarAppButton(
+    const wux::FrameworkElement& element) {
+    if (!element) {
+        return;
+    }
+    try {
+        auto peer = wuxap::FrameworkElementAutomationPeer::FromElement(element);
+        if (!peer) {
+            peer = wuxap::FrameworkElementAutomationPeer::CreatePeerForElement(
+                element);
+        }
+        if (!peer) {
+            return;
+        }
+        std::wstring automationId = peer.GetAutomationId().c_str();
+        constexpr std::wstring_view prefix = L"Appid: ";
+        if (automationId.size() <= prefix.size() ||
+            _wcsnicmp(automationId.c_str(), prefix.data(), prefix.size()) != 0) {
+            return;
+        }
+        const std::wstring appId = automationId.substr(prefix.size());
+        const std::wstring normalized = NormalizedAppId(appId);
+        const auto folders = ReadTaskbarFoldersSnapshot();
+        const auto matchingFolder = std::find_if(
+            folders.folders.begin(), folders.folders.end(),
+            [&normalized](const auto& folder) {
+                return std::any_of(
+                    folder.items.begin(), folder.items.end(),
+                    [&normalized](const auto& item) {
+                        return NormalizedAppId(item.appId) == normalized;
+                    });
+            });
+        if (!folders.enabled || matchingFolder == folders.folders.end()) {
+            return;
+        }
+        const AppGroupSnapshot& snapshot = *matchingFolder;
+        std::vector<std::wstring> groupIds;
+        for (const auto& item : snapshot.items) {
+            if (!item.appId.empty()) {
+                const auto candidate = NormalizedAppId(item.appId);
+                if (std::find(groupIds.begin(), groupIds.end(), candidate) ==
+                    groupIds.end()) {
+                    groupIds.push_back(candidate);
+                }
+            }
+        }
+        if (groupIds.size() < 2 ||
+            std::find(groupIds.begin(), groupIds.end(), normalized) ==
+                groupIds.end()) {
+            return;
+        }
+
+        HWND taskbar = FindCurrentProcessTaskbarWindow();
+        if (!taskbar) {
+            return;
+        }
+        const std::wstring key = HiddenTaskbarButtonKey(taskbar, appId);
+        if (g_hiddenTaskbarAppButtons.contains(key)) {
+            return;
+        }
+
+        HiddenTaskbarAppButton hidden{
+            winrt::make_weak(element),
+            FindTaskbarButtonIconSource(element),
+            element.Width(), element.MinWidth(), element.MaxWidth(),
+            element.Opacity(), element.Margin(), element.IsHitTestVisible()};
+        auto [insertedLease, inserted] =
+            g_hiddenTaskbarAppButtons.emplace(key, std::move(hidden));
+        if (!inserted) {
+            return;
+        }
+        auto& lease = insertedLease->second;
+        if (normalized == groupIds.front()) {
+            if (!InstallTaskbarFolderAnchorOverlay(lease, element, snapshot)) {
+                RestoreHiddenTaskbarButton(lease);
+                g_hiddenTaskbarAppButtons.erase(insertedLease);
+                return;
+            }
+        } else {
+            element.Width(0.01);
+            element.MinWidth(0);
+            element.MaxWidth(0.01);
+            element.Margin(wux::ThicknessHelper::FromUniformLength(0));
+            element.Opacity(0);
+            element.IsHitTestVisible(false);
+        }
+        Wh_Log(L"Observed taskbar button grouped: %s", appId.c_str());
+        if (lease.iconSource) {
+            RefreshInsertedTaskbarWidgetsRoots();
+        }
+    } catch (const winrt::hresult_error& error) {
+        Wh_Log(L"Observed taskbar button grouping failed: 0x%08X %s",
+               static_cast<unsigned>(error.code().value),
+               error.message().c_str());
+    } catch (...) {
+    }
+}
+
+void RestoreHiddenTaskbarButton(HiddenTaskbarAppButton& hidden) {
+    auto element = hidden.element.get();
+    if (!element) {
+        return;
+    }
+    try {
+        if (hidden.folderAnchor) {
+            if (hidden.pointerEntered.value) {
+                element.PointerEntered(hidden.pointerEntered);
+            }
+            if (hidden.pointerExited.value) {
+                element.PointerExited(hidden.pointerExited);
+            }
+            if (hidden.contentControl) {
+                hidden.contentControl.Content(hidden.originalContent);
+            }
+            if (hidden.anchorPopup) {
+                hidden.anchorPopup.IsOpen(false);
+                hidden.anchorPopup.Child(nullptr);
+                hidden.anchorPopup = nullptr;
+            }
+        }
+        element.Width(hidden.width);
+        element.MinWidth(hidden.minWidth);
+        element.MaxWidth(hidden.maxWidth);
+        element.Opacity(hidden.opacity);
+        element.Margin(hidden.margin);
+        element.IsHitTestVisible(hidden.hitTestVisible);
+    } catch (...) {
+    }
+}
+
+void UpdateTaskbarFolderAnchorOverlayPositions() {
+    for (auto& [_, hidden] : g_hiddenTaskbarAppButtons) {
+        if (!hidden.folderAnchor || !hidden.anchorPopup) {
+            continue;
+        }
+        auto element = hidden.element.get();
+        if (!element) {
+            continue;
+        }
+        try {
+            const auto point =
+                element.TransformToVisual(nullptr).TransformPoint({0, 0});
+            // Popup offsets don't follow a TaskListButton when Windows reorders
+            // or recenters the native task list. Update only after a meaningful
+            // movement; avoiding UpdateLayout here prevents layout recursion in
+            // Explorer's XAML tree.
+            if (std::abs(hidden.anchorPopup.HorizontalOffset() - point.X) > 0.25) {
+                hidden.anchorPopup.HorizontalOffset(point.X);
+            }
+            if (std::abs(hidden.anchorPopup.VerticalOffset() - point.Y) > 0.25) {
+                hidden.anchorPopup.VerticalOffset(point.Y);
+            }
+        } catch (...) {
+        }
+    }
+}
+
+void EnsureTaskbarFolderAnchorPositionTimer() {
+    if (!g_taskbarFolderAnchorPositionTimer) {
+        wux::DispatcherTimer timer;
+        timer.Interval(std::chrono::milliseconds(120));
+        timer.Tick([](auto const&, auto const&) {
+            const bool hasFolderAnchor = std::any_of(
+                g_hiddenTaskbarAppButtons.begin(),
+                g_hiddenTaskbarAppButtons.end(),
+                [](const auto& entry) {
+                    return entry.second.folderAnchor &&
+                           entry.second.anchorPopup &&
+                           entry.second.element.get();
+                });
+            if (!hasFolderAnchor) {
+                if (g_taskbarFolderAnchorPositionTimer) {
+                    g_taskbarFolderAnchorPositionTimer.Stop();
+                }
+                return;
+            }
+            UpdateTaskbarFolderAnchorOverlayPositions();
+        });
+        g_taskbarFolderAnchorPositionTimer = timer;
+    }
+    g_taskbarFolderAnchorPositionTimer.Start();
+}
+
+void RestoreTaskbarFolderAnchorOverlaysOnCurrentThread() {
+    for (auto& [_, hidden] : g_hiddenTaskbarAppButtons) {
+        if (!hidden.folderAnchor || !hidden.anchorPopup) {
+            continue;
+        }
+        if (auto element = hidden.element.get()) {
+            try {
+                element.Opacity(0.001);
+                hidden.anchorPopup.IsOpen(true);
+            } catch (...) {
+            }
+        }
+    }
+    UpdateTaskbarFolderAnchorOverlayPositions();
+}
+
+void RestoreAllGroupedTaskbarButtons() {
+    RestoreShiftedNativeTaskbarButtons();
+    if (g_taskbarFolderAnchorPositionTimer) {
+        g_taskbarFolderAnchorPositionTimer.Stop();
+    }
+    for (auto& [_, hidden] : g_hiddenTaskbarAppButtons) {
+        RestoreHiddenTaskbarButton(hidden);
+    }
+    g_hiddenTaskbarAppButtons.clear();
+}
+
+void ValidateTaskbarFolderLeasesFailOpen() {
+    const auto snapshot = ReadTaskbarFoldersSnapshot();
+    if (!snapshot.enabled) {
+        RestoreAllGroupedTaskbarButtons();
+        return;
+    }
+    for (const auto& folder : snapshot.folders) {
+        if (folder.items.size() < 2) {
+            continue;
+        }
+        const std::wstring anchorId =
+            NormalizedAppId(folder.items.front().appId);
+        std::unordered_set<HWND> taskbarsWithMembers;
+        for (const auto& [key, _] : g_hiddenTaskbarAppButtons) {
+            const size_t separator = key.find(L'|');
+            if (separator == std::wstring::npos) {
+                continue;
+            }
+            const std::wstring appId = key.substr(separator + 1);
+            const bool belongs = std::any_of(
+                folder.items.begin(), folder.items.end(),
+                [&appId](const auto& item) {
+                    return NormalizedAppId(item.appId) == appId;
+                });
+            if (belongs) {
+                const auto taskbarValue = static_cast<uintptr_t>(
+                    std::wcstoull(key.substr(0, separator).c_str(), nullptr, 10));
+                taskbarsWithMembers.insert(reinterpret_cast<HWND>(taskbarValue));
+            }
+        }
+        for (HWND taskbar : taskbarsWithMembers) {
+            const auto anchor = g_hiddenTaskbarAppButtons.find(
+                HiddenTaskbarButtonKey(taskbar, anchorId));
+            if (anchor != g_hiddenTaskbarAppButtons.end() &&
+                anchor->second.folderAnchor) {
+                continue;
+            }
+            for (const auto& item : folder.items) {
+                const auto key = HiddenTaskbarButtonKey(taskbar, item.appId);
+                const auto found = g_hiddenTaskbarAppButtons.find(key);
+                if (found != g_hiddenTaskbarAppButtons.end()) {
+                    RestoreHiddenTaskbarButton(found->second);
+                    g_hiddenTaskbarAppButtons.erase(found);
+                }
+            }
+            Wh_Log(L"Taskbar folder fail-open: anchor lease is unavailable");
+        }
+    }
+    UpdateTaskbarFolderAnchorOverlayPositions();
+}
+
+void RefreshTaskbarFoldersFromObservedButtons() {
+    HideAppGroupHoverStrip();
+    RestoreAllGroupedTaskbarButtons();
+    const auto snapshot = ReadTaskbarFoldersSnapshot();
+    if (!snapshot.enabled) {
+        ResetTaskbarFolderRuntimeStateOnCurrentThread();
+        g_observedTaskbarAppButtons.clear();
+        g_observedTaskbarAppButtons.shrink_to_fit();
+        g_hiddenTaskbarAppButtons.rehash(0);
+        g_shiftedNativeTaskbarButtons.clear();
+        g_shiftedNativeTaskbarButtons.shrink_to_fit();
+        g_taskbarFolderAnchorPositionTimer = nullptr;
+        g_nativeTaskbarShiftTimer = nullptr;
+        return;
+    }
+
+    std::erase_if(g_observedTaskbarAppButtons, [](const auto& observed) {
+        return !observed.element.get();
+    });
+    for (const auto& observed : g_observedTaskbarAppButtons) {
+        if (auto element = observed.element.get()) {
+            TryHideObservedTaskbarAppButton(element);
+        }
+    }
+
+    // Visual-tree diagnostics does not replay elements that were created while
+    // the feature was disabled. Scan the already-owned taskbar roots once when
+    // enabling so no disabled-state observer needs to be retained.
+    for (const auto& module : g_insertedModules) {
+        if (!module.root) {
+            continue;
+        }
+        std::vector<wux::FrameworkElement> buttons;
+        const auto visualRoot = FindTaskbarVisualRoot(
+            module.root.as<wux::DependencyObject>());
+        if (!visualRoot) {
+            continue;
+        }
+        (void)CollectTaskbarButtonElements(visualRoot, buttons);
+        for (const auto& button : buttons) {
+            TryHideObservedTaskbarAppButton(button);
+        }
+    }
+    ValidateTaskbarFolderLeasesFailOpen();
+}
+
+bool InvokeGroupedTaskbarApp(const std::wstring& appId) {
+    const std::wstring normalized = NormalizedAppId(appId);
+    for (auto& [key, hidden] : g_hiddenTaskbarAppButtons) {
+        const size_t separator = key.find(L'|');
+        if (separator == std::wstring::npos ||
+            key.substr(separator + 1) != normalized) {
+            continue;
+        }
+        auto element = hidden.element.get();
+        if (!element) {
+            continue;
+        }
+        try {
+            auto peer = wuxap::FrameworkElementAutomationPeer::FromElement(element);
+            if (!peer) {
+                peer = wuxap::FrameworkElementAutomationPeer::CreatePeerForElement(
+                    element);
+            }
+            if (!peer) {
+                continue;
+            }
+            auto pattern = peer.GetPattern(wuxap::PatternInterface::Invoke);
+            if (auto provider = pattern.try_as<wuxaprovider::IInvokeProvider>()) {
+                provider.Invoke();
+                return true;
+            }
+        } catch (const winrt::hresult_error& error) {
+            Wh_Log(L"Grouped taskbar app invoke failed: 0x%08X %s",
+                   static_cast<unsigned>(error.code().value),
+                   error.message().c_str());
+        } catch (...) {
+        }
+    }
+    return false;
+}
+
+wuxm::ImageSource FindGroupedTaskbarIconSource(const std::wstring& appId) {
+    const std::wstring normalized = NormalizedAppId(appId);
+    for (const auto& [key, hidden] : g_hiddenTaskbarAppButtons) {
+        const size_t separator = key.find(L'|');
+        if (separator != std::wstring::npos &&
+            key.substr(separator + 1) == normalized && hidden.iconSource) {
+            return hidden.iconSource;
+        }
+    }
+    return nullptr;
+}
+
+void AlignAppGroupRootToAnchor(wux::UIElement const& root,
+                               HWND taskbar,
+                               const std::wstring& anchorAppId) {
+    if (!root || !taskbar || anchorAppId.empty()) {
+        return;
+    }
+    const auto found = g_hiddenTaskbarAppButtons.find(
+        HiddenTaskbarButtonKey(taskbar, anchorAppId));
+    if (found == g_hiddenTaskbarAppButtons.end()) {
+        return;
+    }
+    auto anchor = found->second.element.get();
+    auto rootElement = root.try_as<wux::FrameworkElement>();
+    auto host = rootElement
+                    ? rootElement.Parent().try_as<wuxc::Canvas>()
+                    : nullptr;
+    auto taskbarWidgetsRoot = host
+                                  ? host.Parent().try_as<wux::UIElement>()
+                                  : nullptr;
+    if (!anchor || !host || !taskbarWidgetsRoot) {
+        return;
+    }
+    RECT taskbarRectangle{};
+    RECT anchorRectangle{};
+    if (!GetWindowRect(taskbar, &taskbarRectangle) ||
+        !GetTaskbarElementScreenRectangle(
+            anchor, taskbar, anchorRectangle)) {
+        return;
+    }
+    try {
+        const double scale =
+            static_cast<double>(GetDpiForWindow(taskbar)) / 96.0;
+        const auto rootPoint =
+            taskbarWidgetsRoot.TransformToVisual(nullptr).TransformPoint({0, 0});
+        const double rootScreenLeft =
+            taskbarRectangle.left + rootPoint.X * scale;
+        const double desiredLeft =
+            (anchorRectangle.left - rootScreenLeft) / scale - 4.0;
+        wuxc::Canvas::SetLeft(
+            root,
+            std::clamp(desiredLeft, 0.0,
+                       std::max(0.0, host.ActualWidth() - 52.0)));
+    } catch (...) {
+    }
+}
+
+void ApplyGroupedTaskbarButtonVisibility(wux::UIElement const& root) {
+    if (!root) {
+        return;
+    }
+    HWND taskbar = FindCurrentProcessTaskbarWindow();
+    if (!taskbar) {
+        return;
+    }
+
+    const AppGroupSnapshot snapshot = ReadAppGroupSnapshot();
+    std::unordered_set<std::wstring> groupedAppIds;
+    std::wstring anchorAppId;
+    for (const auto& item : snapshot.items) {
+        if (!item.appId.empty()) {
+            const auto normalized = NormalizedAppId(item.appId);
+            if (anchorAppId.empty()) {
+                anchorAppId = normalized;
+            }
+            groupedAppIds.insert(normalized);
+        }
+    }
+    if (groupedAppIds.size() < 2) {
+        groupedAppIds.clear();
+    }
+
+    const std::wstring keyPrefix =
+        std::to_wstring(reinterpret_cast<uintptr_t>(taskbar)) + L"|";
+    for (auto iterator = g_hiddenTaskbarAppButtons.begin();
+         iterator != g_hiddenTaskbarAppButtons.end();) {
+        if (iterator->first.rfind(keyPrefix, 0) != 0) {
+            ++iterator;
+            continue;
+        }
+        const std::wstring appId = iterator->first.substr(keyPrefix.size());
+        auto element = iterator->second.element.get();
+        bool stillAttached = false;
+        if (element) {
+            try {
+                stillAttached =
+                    wuxm::VisualTreeHelper::GetParent(element) != nullptr;
+            } catch (...) {
+            }
+        }
+        if (!groupedAppIds.contains(appId) || !stillAttached) {
+            if (!groupedAppIds.contains(appId)) {
+                RestoreHiddenTaskbarButton(iterator->second);
+            }
+            iterator = g_hiddenTaskbarAppButtons.erase(iterator);
+        } else {
+            try {
+                if (appId == anchorAppId) {
+                    element.Width(iterator->second.width);
+                    element.MinWidth(iterator->second.minWidth);
+                    element.MaxWidth(iterator->second.maxWidth);
+                    element.Margin(iterator->second.margin);
+                    element.Opacity(iterator->second.anchorPopup
+                                        ? 0.001
+                                        : iterator->second.opacity);
+                    element.IsHitTestVisible(true);
+                } else {
+                    element.Width(0.01);
+                    element.MinWidth(0);
+                    element.MaxWidth(0.01);
+                    element.Margin(wux::ThicknessHelper::FromUniformLength(0));
+                    element.Opacity(0);
+                    element.IsHitTestVisible(false);
+                }
+            } catch (...) {
+            }
+            ++iterator;
+        }
+    }
+    if (groupedAppIds.empty()) {
+        return;
+    }
+
+    UpdateTaskbarFolderAnchorOverlayPositions();
+
+    AlignAppGroupRootToAnchor(root, taskbar, anchorAppId);
+
+    const bool hasMissingElement = std::any_of(
+        groupedAppIds.begin(), groupedAppIds.end(),
+        [&](const std::wstring& appId) {
+            return !g_hiddenTaskbarAppButtons.contains(keyPrefix + appId);
+        });
+    if (!hasMissingElement) {
+        return;
+    }
+
+    std::vector<CachedTaskbarUiaButtons::AppButton> cachedApps;
+    {
+        std::lock_guard lock(g_taskbarUiaCacheMutex);
+        auto found = g_taskbarUiaButtonCache.find(taskbar);
+        if (found != g_taskbarUiaButtonCache.end()) {
+            cachedApps = found->second.appButtons;
+        }
+    }
+
+    std::vector<wux::FrameworkElement> candidates;
+    auto visualRoot = FindTaskbarVisualRoot(root.as<wux::DependencyObject>());
+    if (visualRoot) {
+        (void)CollectTaskbarButtonElements(visualRoot, candidates);
+    }
+    std::erase_if(g_observedTaskbarAppButtons, [](const auto& observed) {
+        return !observed.element.get();
+    });
+    for (const auto& observed : g_observedTaskbarAppButtons) {
+        auto element = observed.element.get();
+        if (!element) {
+            continue;
+        }
+        const auto abi = winrt::get_abi(element);
+        const bool alreadyPresent = std::any_of(
+            candidates.begin(), candidates.end(),
+            [abi](const auto& candidate) {
+                return winrt::get_abi(candidate) == abi;
+            });
+        if (!alreadyPresent) {
+            candidates.push_back(element);
+        }
+    }
+
+    struct CandidateLocation {
+        wux::FrameworkElement element{nullptr};
+        RECT rectangle{};
+    };
+    std::vector<CandidateLocation> candidateLocations;
+    for (const auto& candidate : candidates) {
+        RECT rectangle{};
+        if (GetTaskbarElementScreenRectangle(candidate, taskbar, rectangle)) {
+            candidateLocations.push_back({candidate, rectangle});
+        }
+    }
+    std::sort(candidateLocations.begin(), candidateLocations.end(),
+              [](const auto& left, const auto& right) {
+                  return left.rectangle.left < right.rectangle.left;
+              });
+    std::sort(cachedApps.begin(), cachedApps.end(),
+              [](const auto& left, const auto& right) {
+                  return left.rectangle.left < right.rectangle.left;
+              });
+    static thread_local std::unordered_set<std::wstring> loggedScans;
+    std::wstring scanKey = keyPrefix;
+    for (const auto& appId : groupedAppIds) {
+        scanKey += appId + L";";
+    }
+    if (!cachedApps.empty() && !candidateLocations.empty() &&
+        loggedScans.insert(scanKey).second) {
+        Wh_Log(L"Taskbar group mapping scan: hwnd=%08X UIA apps=%zu XAML buttons=%zu",
+               static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(taskbar)),
+               cachedApps.size(), candidateLocations.size());
+    }
+
+    for (size_t appIndex = 0; appIndex < cachedApps.size(); ++appIndex) {
+        const auto& app = cachedApps[appIndex];
+        const std::wstring normalized = NormalizedAppId(app.appId);
+        if (!groupedAppIds.contains(normalized)) {
+            continue;
+        }
+        const std::wstring key = HiddenTaskbarButtonKey(taskbar, app.appId);
+        if (g_hiddenTaskbarAppButtons.contains(key)) {
+            continue;
+        }
+
+        wux::FrameworkElement match{nullptr};
+        long bestDistance = 1000000;
+        const long appCenterX = (app.rectangle.left + app.rectangle.right) / 2;
+        const long appCenterY = (app.rectangle.top + app.rectangle.bottom) / 2;
+        for (const auto& candidate : candidateLocations) {
+            const auto& candidateRectangle = candidate.rectangle;
+            const long candidateCenterX =
+                (candidateRectangle.left + candidateRectangle.right) / 2;
+            const long candidateCenterY =
+                (candidateRectangle.top + candidateRectangle.bottom) / 2;
+            const long distance = std::abs(candidateCenterX - appCenterX) +
+                                  std::abs(candidateCenterY - appCenterY);
+            if (distance < bestDistance && distance <= 24) {
+                bestDistance = distance;
+                match = candidate.element;
+            }
+        }
+        if (!match && candidateLocations.size() == cachedApps.size() &&
+            appIndex < candidateLocations.size()) {
+            match = candidateLocations[appIndex].element;
+        }
+        if (!match) {
+            Wh_Log(L"Taskbar group mapping missed %s (best distance %ld)",
+                   app.appId.c_str(), bestDistance);
+            continue;
+        }
+
+        HiddenTaskbarAppButton hidden{
+            winrt::make_weak(match),
+            FindTaskbarButtonIconSource(match),
+            match.Width(), match.MinWidth(), match.MaxWidth(),
+            match.Opacity(), match.Margin(), match.IsHitTestVisible()};
+        auto [insertedLease, inserted] =
+            g_hiddenTaskbarAppButtons.emplace(key, std::move(hidden));
+        if (!inserted) {
+            continue;
+        }
+        auto& lease = insertedLease->second;
+        try {
+            if (normalized == anchorAppId) {
+                if (!InstallTaskbarFolderAnchorOverlay(lease, match, snapshot)) {
+                    RestoreHiddenTaskbarButton(lease);
+                    g_hiddenTaskbarAppButtons.erase(insertedLease);
+                    continue;
+                }
+            } else {
+                match.Width(0.01);
+                match.MinWidth(0);
+                match.MaxWidth(0.01);
+                match.Margin(wux::ThicknessHelper::FromUniformLength(0));
+                match.Opacity(0);
+                match.IsHitTestVisible(false);
+            }
+        } catch (...) {
+        }
+        Wh_Log(L"Grouped taskbar button hidden: %s", app.appId.c_str());
+    }
+    AlignAppGroupRootToAnchor(root, taskbar, anchorAppId);
+}
+
 std::vector<HWND> EnumerateTaskbarWindowsForUia() {
     struct Context {
         DWORD processId;
@@ -8595,7 +11523,10 @@ std::vector<HWND> EnumerateTaskbarWindowsForUia() {
 bool ReadTaskbarUiaButtonRectangles(
     IUIAutomation* automation,
     HWND taskbar,
-    std::vector<RECT>& rectangles) {
+    bool includeFolderAppDetails,
+    std::vector<RECT>& rectangles,
+    std::vector<CachedTaskbarUiaButtons::AppButton>& appButtons,
+    std::vector<RECT>& appGroupRectangles) {
     if (!automation || !taskbar || !IsWindow(taskbar)) {
         return false;
     }
@@ -8638,23 +11569,22 @@ bool ReadTaskbarUiaButtonRectangles(
 
     rectangles.clear();
     rectangles.reserve(static_cast<size_t>(std::max(0, length)));
+    appButtons.clear();
+    appButtons.reserve(static_cast<size_t>(std::max(0, length)));
+    appGroupRectangles.clear();
     for (int index = 0; index < length; ++index) {
         winrt::com_ptr<IUIAutomationElement> button;
         if (FAILED(buttons->GetElement(index, button.put())) || !button) {
             continue;
         }
 
+        std::wstring automationIdText;
         BSTR automationId = nullptr;
         if (SUCCEEDED(button->get_CurrentAutomationId(&automationId)) &&
             automationId) {
-            const std::wstring_view id(
+            automationIdText.assign(
                 automationId, static_cast<size_t>(SysStringLen(automationId)));
-            const bool belongsToTaskbarWidgets =
-                id.starts_with(L"TaskbarWidgets");
             SysFreeString(automationId);
-            if (belongsToTaskbarWidgets) {
-                continue;
-            }
         }
 
         RECT rectangle{};
@@ -8671,7 +11601,49 @@ bool ReadTaskbarUiaButtonRectangles(
         if (verticalOverlap <= 0 || verticalOverlap * 2 < height) {
             continue;
         }
+
+        if (automationIdText.rfind(L"TaskbarWidgets", 0) == 0) {
+            if (_wcsicmp(automationIdText.c_str(),
+                         L"TaskbarWidgetsAppGroupButton") == 0) {
+                appGroupRectangles.push_back(rectangle);
+            }
+            continue;
+        }
+
         rectangles.push_back(rectangle);
+
+        if (!includeFolderAppDetails) {
+            continue;
+        }
+
+        constexpr std::wstring_view appIdPrefix = L"Appid: ";
+        if (automationIdText.size() <= appIdPrefix.size() ||
+            _wcsnicmp(automationIdText.c_str(), appIdPrefix.data(),
+                      appIdPrefix.size()) != 0) {
+            continue;
+        }
+
+        std::wstring label;
+        BSTR name = nullptr;
+        if (SUCCEEDED(button->get_CurrentName(&name)) && name) {
+            label.assign(name, static_cast<size_t>(SysStringLen(name)));
+            SysFreeString(name);
+        }
+        label.erase(std::remove_if(label.begin(), label.end(), [](wchar_t value) {
+                        return value < L' ';
+                    }),
+                    label.end());
+        if (label.empty()) {
+            label = automationIdText.substr(appIdPrefix.size());
+        }
+        if (label.size() > 80) {
+            label.resize(80);
+        }
+
+        appButtons.push_back(CachedTaskbarUiaButtons::AppButton{
+            rectangle,
+            automationIdText.substr(appIdPrefix.size()),
+            std::move(label)});
     }
     return true;
 }
@@ -8691,8 +11663,13 @@ void RefreshTaskbarUiaButtonCache() {
     const auto now = std::chrono::steady_clock::now();
     for (HWND taskbar : EnumerateTaskbarWindowsForUia()) {
         std::vector<RECT> rectangles;
+        std::vector<CachedTaskbarUiaButtons::AppButton> appButtons;
+        std::vector<RECT> appGroupRectangles;
         if (!ReadTaskbarUiaButtonRectangles(
-                automation.get(), taskbar, rectangles) ||
+                automation.get(), taskbar,
+                g_taskbarFoldersRuntimeEnabled,
+                rectangles, appButtons,
+                appGroupRectangles) ||
             rectangles.empty()) {
             continue;
         }
@@ -8706,8 +11683,567 @@ void RefreshTaskbarUiaButtonCache() {
         }
         std::lock_guard lock(g_taskbarUiaCacheMutex);
         g_taskbarUiaButtonCache[taskbar] =
-            CachedTaskbarUiaButtons{std::move(rectangles), now};
+            CachedTaskbarUiaButtons{
+                std::move(rectangles), std::move(appButtons),
+                std::move(appGroupRectangles), now};
     }
+}
+
+struct TaskbarAppButtonHit {
+    HWND taskbar{};
+    CachedTaskbarUiaButtons::AppButton button;
+};
+
+bool PointInsideRectangle(const POINT& point, const RECT& rectangle) {
+    return point.x >= rectangle.left && point.x < rectangle.right &&
+           point.y >= rectangle.top && point.y < rectangle.bottom;
+}
+
+std::optional<TaskbarAppButtonHit> FindTaskbarAppButtonAtPoint(
+    const POINT& point) {
+    std::lock_guard lock(g_taskbarUiaCacheMutex);
+    for (const auto& [taskbar, cached] : g_taskbarUiaButtonCache) {
+        if (!IsWindow(taskbar) || !IsWindowVisible(taskbar)) {
+            continue;
+        }
+        for (const auto& app : cached.appButtons) {
+            if (PointInsideRectangle(point, app.rectangle)) {
+                return TaskbarAppButtonHit{taskbar, app};
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<TaskbarAppButtonHit> FindTaskbarAppButtonById(
+    HWND taskbar, const std::wstring& appId) {
+    const auto normalized = NormalizedAppId(appId);
+    std::lock_guard lock(g_taskbarUiaCacheMutex);
+    const auto found = g_taskbarUiaButtonCache.find(taskbar);
+    if (found == g_taskbarUiaButtonCache.end()) {
+        return std::nullopt;
+    }
+    const auto button = std::find_if(
+        found->second.appButtons.begin(), found->second.appButtons.end(),
+        [&normalized](const auto& candidate) {
+            return NormalizedAppId(candidate.appId) == normalized;
+        });
+    return button == found->second.appButtons.end()
+               ? std::nullopt
+               : std::optional<TaskbarAppButtonHit>{
+                     TaskbarAppButtonHit{taskbar, *button}};
+}
+
+constexpr auto kTaskbarFolderGroupingDwell =
+    std::chrono::milliseconds(550);
+
+void CancelNativeTaskbarDrag(HWND taskbar, const POINT& point) {
+    std::vector<HWND> windows;
+    if (HWND pointWindow = WindowFromPoint(point)) {
+        windows.push_back(pointWindow);
+        if (HWND root = GetAncestor(pointWindow, GA_ROOT);
+            root && root != pointWindow) {
+            windows.push_back(root);
+        }
+    }
+    if (taskbar &&
+        std::find(windows.begin(), windows.end(), taskbar) == windows.end()) {
+        windows.push_back(taskbar);
+    }
+
+    for (HWND window : windows) {
+        DWORD_PTR ignored = 0;
+        SendMessageTimeout(window, WM_CANCELMODE, 0, 0,
+                           SMTO_ABORTIFHUNG | SMTO_NORMAL, 75, &ignored);
+    }
+}
+
+bool ResumeNativeTaskbarDrag(
+    const TaskbarAppButtonHit& source, const POINT& cursor) {
+    const auto currentSource =
+        FindTaskbarAppButtonById(source.taskbar, source.button.appId);
+    if (!currentSource) {
+        return false;
+    }
+    const RECT& rectangle = currentSource->button.rectangle;
+    const POINT sourceCenter{
+        (rectangle.left + rectangle.right) / 2,
+        (rectangle.top + rectangle.bottom) / 2};
+    INPUT release{};
+    release.type = INPUT_MOUSE;
+    release.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    release.mi.dwExtraInfo = 0x5457464452414752ULL;
+    INPUT press{};
+    press.type = INPUT_MOUSE;
+    press.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    press.mi.dwExtraInfo = 0x5457464452414752ULL;
+
+    // Restart the native drag from the original application's current slot,
+    // then return the pointer to its physical position before the next frame.
+    SetCursorPos(sourceCenter.x, sourceCenter.y);
+    SendInput(1, &release, sizeof(INPUT));
+    SendInput(1, &press, sizeof(INPUT));
+    SetCursorPos(cursor.x, cursor.y);
+    return true;
+}
+
+bool IsPointOverAppGroup(const POINT& point, HWND& taskbar) {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard lock(g_taskbarUiaCacheMutex);
+    for (const auto& [candidate, cached] : g_taskbarUiaButtonCache) {
+        if (now - cached.capturedAt > std::chrono::seconds(2)) {
+            continue;
+        }
+        for (const RECT& rectangle : cached.appGroupRectangles) {
+            if (PointInsideRectangle(point, rectangle)) {
+                taskbar = candidate;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void MoveAppGroupToTaskbarButton(const std::wstring& instanceId,
+                                 HWND taskbar,
+                                 const RECT& target) {
+    RECT taskbarRectangle{};
+    if (!taskbar || !GetWindowRect(taskbar, &taskbarRectangle)) {
+        return;
+    }
+    const double taskbarWidth =
+        static_cast<double>(taskbarRectangle.right - taskbarRectangle.left);
+    if (taskbarWidth <= 52.0) {
+        return;
+    }
+    const double scale = static_cast<double>(GetDpiForWindow(taskbar)) / 96.0;
+    const double groupWidth = 52.0 * std::max(0.5, scale);
+    const double usableWidth = std::max(
+        groupWidth + 1.0,
+        taskbarWidth - kTaskbarWidgetsOverlayMinRightReserve * scale);
+    const double targetLeft =
+        static_cast<double>(target.left - taskbarRectangle.left);
+    const int anchorPercent = static_cast<int>(std::lround(std::clamp(
+        targetLeft / std::max(1.0, usableWidth - groupWidth) * 100.0,
+        0.0, 100.0)));
+    WriteTaskbarWidgetsCommand(
+        L"moveWidget", L"", instanceId, anchorPercent, 0);
+}
+
+void DispatchTaskbarFolderDropPreview(
+    const TaskbarFolderDropPreviewRequest& request);
+void DispatchRestoreTaskbarFolderAnchorOverlays();
+
+HWND g_taskbarFolderDragPreviewWindow = nullptr;
+
+void HideTaskbarFolderDragPreview() {
+    DispatchTaskbarFolderDropPreview(TaskbarFolderDropPreviewRequest{});
+    if (g_taskbarFolderDragPreviewWindow &&
+        IsWindow(g_taskbarFolderDragPreviewWindow)) {
+        ShowWindow(g_taskbarFolderDragPreviewWindow, SW_HIDE);
+    }
+}
+
+void DestroyTaskbarFolderDragPreview() {
+    HWND window = g_taskbarFolderDragPreviewWindow;
+    g_taskbarFolderDragPreviewWindow = nullptr;
+    if (window && IsWindow(window)) {
+        PostMessage(window, WM_CLOSE, 0, 0);
+    }
+}
+
+bool IsTaskbarFolderAnchorAppId(const std::wstring& appId) {
+    const auto normalized = NormalizedAppId(appId);
+    const auto folders = ReadTaskbarFoldersSnapshot();
+    return std::any_of(
+        folders.folders.begin(), folders.folders.end(),
+        [&normalized](const auto& folder) {
+            return folder.items.size() >= 2 &&
+                   NormalizedAppId(folder.items.front().appId) == normalized;
+        });
+}
+
+BYTE TaskbarFolderPreviewColorChannel(
+    const std::wstring& appId, unsigned shift) {
+    const size_t hash = std::hash<std::wstring>{}(NormalizedAppId(appId));
+    return static_cast<BYTE>(90 + ((hash >> shift) & 0x7F));
+}
+
+void DrawTaskbarFolderDragPreview(
+    const TaskbarAppButtonHit& source,
+    const TaskbarAppButtonHit& target,
+    double progress,
+    bool ready) {
+    constexpr int padding = 4;
+    const int targetWidth = target.button.rectangle.right -
+                            target.button.rectangle.left;
+    const int targetHeight = target.button.rectangle.bottom -
+                             target.button.rectangle.top;
+    const int width = std::max(36, targetWidth + padding * 2);
+    const int height = std::max(36, targetHeight + padding * 2);
+    if (width <= 0 || height <= 0) {
+        HideTaskbarFolderDragPreview();
+        return;
+    }
+
+    if (!g_taskbarFolderDragPreviewWindow ||
+        !IsWindow(g_taskbarFolderDragPreviewWindow)) {
+        g_taskbarFolderDragPreviewWindow = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW |
+                WS_EX_NOACTIVATE,
+            L"STATIC", L"", WS_POPUP,
+            target.button.rectangle.left - padding,
+            target.button.rectangle.top - padding,
+            width, height, nullptr, nullptr, GetModuleHandle(nullptr), nullptr);
+        if (!g_taskbarFolderDragPreviewWindow) {
+            return;
+        }
+    }
+
+    std::vector<BYTE> pixels(
+        static_cast<size_t>(width) * static_cast<size_t>(height) * 4, 0);
+    gdi::Bitmap bitmap(width, height, width * 4,
+                       PixelFormat32bppPARGB, pixels.data());
+    gdi::Graphics graphics(&bitmap);
+    graphics.SetSmoothingMode(gdi::SmoothingModeAntiAlias);
+    graphics.Clear(gdi::Color(0, 0, 0, 0));
+
+    progress = std::clamp(progress, 0.0, 1.0);
+    const double eased = 1.0 - std::pow(1.0 - progress, 3.0);
+    const float centerX = static_cast<float>(width) / 2.0f;
+    const float centerY = static_cast<float>(height) / 2.0f;
+    const float haloInset = 2.5f;
+
+    gdi::SolidBrush halo(gdi::Color(
+        ready ? 88 : static_cast<BYTE>(32 + progress * 38),
+        ready ? 42 : 15, ready ? 185 : 92, ready ? 232 : 170));
+    graphics.FillEllipse(
+        &halo, haloInset, haloInset,
+        static_cast<float>(width) - haloInset * 2.0f,
+        static_cast<float>(height) - haloInset * 2.0f);
+
+    gdi::Pen track(gdi::Color(105, 148, 163, 184), 2.0f);
+    graphics.DrawEllipse(
+        &track, haloInset, haloInset,
+        static_cast<float>(width) - haloInset * 2.0f,
+        static_cast<float>(height) - haloInset * 2.0f);
+    gdi::Pen progressPen(
+        gdi::Color(ready ? 255 : 225, 96, ready ? 235 : 190, 255),
+        ready ? 3.0f : 2.5f);
+    graphics.DrawArc(
+        &progressPen, haloInset, haloInset,
+        static_cast<float>(width) - haloInset * 2.0f,
+        static_cast<float>(height) - haloInset * 2.0f,
+        -90.0f, static_cast<float>(360.0 * progress));
+
+    const float tileSize = ready ? 13.0f : 15.0f;
+    const float separation = static_cast<float>(11.0 * (1.0 - eased) + 4.0);
+    const float tileTop = centerY - tileSize / 2.0f;
+    const auto sourceColor = gdi::Color(
+        245,
+        TaskbarFolderPreviewColorChannel(source.button.appId, 0),
+        TaskbarFolderPreviewColorChannel(source.button.appId, 8),
+        TaskbarFolderPreviewColorChannel(source.button.appId, 16));
+    const auto targetColor = gdi::Color(
+        245,
+        TaskbarFolderPreviewColorChannel(target.button.appId, 0),
+        TaskbarFolderPreviewColorChannel(target.button.appId, 8),
+        TaskbarFolderPreviewColorChannel(target.button.appId, 16));
+    gdi::SolidBrush sourceBrush(sourceColor);
+    gdi::SolidBrush targetBrush(targetColor);
+    graphics.FillRectangle(
+        &sourceBrush, centerX - separation - tileSize / 2.0f,
+        tileTop, tileSize, tileSize);
+    graphics.FillRectangle(
+        &targetBrush, centerX + separation - tileSize / 2.0f,
+        tileTop, tileSize, tileSize);
+
+    if (ready) {
+        gdi::SolidBrush center(gdi::Color(245, 245, 250, 255));
+        graphics.FillEllipse(&center, centerX - 2.0f, centerY - 2.0f,
+                             4.0f, 4.0f);
+    }
+
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* dibBits = nullptr;
+    HDC screenDc = GetDC(nullptr);
+    HDC memoryDc = CreateCompatibleDC(screenDc);
+    HBITMAP dib = CreateDIBSection(
+        screenDc, &info, DIB_RGB_COLORS, &dibBits, nullptr, 0);
+    if (memoryDc && dib && dibBits) {
+        std::memcpy(dibBits, pixels.data(), pixels.size());
+        HGDIOBJ oldBitmap = SelectObject(memoryDc, dib);
+        POINT destination{
+            target.button.rectangle.left - padding,
+            target.button.rectangle.top - padding};
+        SIZE size{width, height};
+        POINT sourcePoint{};
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        UpdateLayeredWindow(
+            g_taskbarFolderDragPreviewWindow, screenDc, &destination,
+            &size, memoryDc, &sourcePoint, 0, &blend, ULW_ALPHA);
+        SelectObject(memoryDc, oldBitmap);
+        SetWindowPos(g_taskbarFolderDragPreviewWindow, HWND_TOPMOST,
+                     destination.x, destination.y, width, height,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    if (dib) {
+        DeleteObject(dib);
+    }
+    if (memoryDc) {
+        DeleteDC(memoryDc);
+    }
+    if (screenDc) {
+        ReleaseDC(nullptr, screenDc);
+    }
+}
+
+struct TaskbarFolderMouseGestureState {
+    bool leftDown{};
+    bool dragging{};
+    bool targetReady{};
+    bool nativeDragSuspended{};
+    bool previewShown{};
+    bool sourceIsFolderAnchor{};
+    bool nativeCancelConfirmed{};
+    POINT startPoint{};
+    POINT cursor{};
+    std::optional<TaskbarAppButtonHit> source;
+    std::optional<TaskbarAppButtonHit> target;
+    std::chrono::steady_clock::time_point targetEnteredAt{};
+    std::chrono::steady_clock::time_point nextGeometryRefresh{};
+    UINT_PTR dwellTimer{};
+};
+
+TaskbarFolderMouseGestureState g_taskbarFolderMouseGesture;
+bool g_taskbarFolderHideVisualRequested = false;
+bool g_taskbarFolderRestoreAnchorRequested = false;
+struct TaskbarFolderPendingCommit {
+    TaskbarAppButtonHit source;
+    TaskbarAppButtonHit target;
+};
+std::optional<TaskbarFolderPendingCommit> g_taskbarFolderPendingCommit;
+constexpr ULONG_PTR kTaskbarFolderNativeDragRecoveryExtraInfo =
+    0x5457464452414752ULL;
+
+VOID CALLBACK TaskbarFolderDwellTimerProc(
+    HWND, UINT, UINT_PTR, DWORD) {
+    PollTaskbarAppGroupingGesture();
+}
+
+void ResetTaskbarFolderMouseGesture(bool restoreFolderAnchor) {
+    if (g_taskbarFolderMouseGesture.previewShown) {
+        g_taskbarFolderHideVisualRequested = true;
+    }
+    const bool sourceWasFolderAnchor =
+        g_taskbarFolderMouseGesture.sourceIsFolderAnchor;
+    const UINT_PTR dwellTimer = g_taskbarFolderMouseGesture.dwellTimer;
+    g_taskbarFolderMouseGesture = {};
+    if (dwellTimer) {
+        KillTimer(nullptr, dwellTimer);
+    }
+    if (restoreFolderAnchor && sourceWasFolderAnchor) {
+        g_taskbarFolderRestoreAnchorRequested = true;
+    }
+}
+
+void ResetTaskbarFolderRuntimeStateOnCurrentThread() {
+    ResetTaskbarFolderMouseGesture(false);
+    g_taskbarFolderPendingCommit.reset();
+    g_taskbarFolderHideVisualRequested = false;
+    g_taskbarFolderRestoreAnchorRequested = false;
+    HideTaskbarFolderDragPreview();
+    DestroyTaskbarFolderDragPreview();
+}
+
+LRESULT CALLBACK TaskbarFolderMouseHookProc(
+    int code, WPARAM message, LPARAM parameter) {
+    if (code < 0 || !parameter || g_uninitializing ||
+        !g_taskbarFoldersRuntimeEnabled) {
+        return CallNextHookEx(nullptr, code, message, parameter);
+    }
+
+    const auto* mouse = reinterpret_cast<const MOUSEHOOKSTRUCT*>(parameter);
+    if (mouse->dwExtraInfo == kTaskbarFolderNativeDragRecoveryExtraInfo) {
+        return CallNextHookEx(nullptr, code, message, parameter);
+    }
+
+    auto& state = g_taskbarFolderMouseGesture;
+    const POINT cursor = mouse->pt;
+    if (message == WM_LBUTTONDOWN) {
+        ResetTaskbarFolderMouseGesture();
+        state.leftDown = true;
+        state.startPoint = cursor;
+        state.source = FindTaskbarAppButtonAtPoint(cursor);
+        if (state.source && !ReadAppGroupSnapshot().loaded) {
+            state.source.reset();
+        }
+        state.sourceIsFolderAnchor =
+            state.source && IsTaskbarFolderAnchorAppId(
+                                state.source->button.appId);
+        state.nextGeometryRefresh =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+        state.cursor = cursor;
+        g_taskbarUiaRefreshRequested = true;
+        return CallNextHookEx(nullptr, code, message, parameter);
+    }
+
+    if (message == WM_MOUSEMOVE && state.leftDown && state.source) {
+        const long long deltaX =
+            static_cast<long long>(cursor.x) - state.startPoint.x;
+        const long long deltaY =
+            static_cast<long long>(cursor.y) - state.startPoint.y;
+        if (deltaX * deltaX + deltaY * deltaY >= 100) {
+            state.dragging = true;
+        }
+        if (!state.dragging || state.sourceIsFolderAnchor) {
+            return CallNextHookEx(nullptr, code, message, parameter);
+        }
+
+        if (state.target) {
+            if (PointInsideRectangle(cursor, state.target->button.rectangle)) {
+                state.cursor = cursor;
+                // The taskbar-thread hook suppresses only Explorer's native
+                // reorder input; the system cursor remains untouched.
+                return 1;
+            }
+
+            const bool resumeNativeDrag = state.nativeDragSuspended;
+            if (state.previewShown) g_taskbarFolderHideVisualRequested = true;
+            state.previewShown = false;
+            state.targetReady = false;
+            state.nativeDragSuspended = false;
+            state.target.reset();
+            if (resumeNativeDrag) {
+                ResumeNativeTaskbarDrag(*state.source, cursor);
+                Wh_Log(L"Taskbar folder preview cancelled; native drag resumed");
+            }
+            g_taskbarUiaRefreshRequested = true;
+            return CallNextHookEx(nullptr, code, message, parameter);
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= state.nextGeometryRefresh) {
+            g_taskbarUiaRefreshRequested = true;
+            state.nextGeometryRefresh = now + std::chrono::milliseconds(150);
+        }
+        const auto target = FindTaskbarAppButtonAtPoint(cursor);
+        if (target &&
+            _wcsicmp(target->button.appId.c_str(),
+                     state.source->button.appId.c_str()) != 0) {
+            state.target = target;
+            state.targetEnteredAt = now;
+            state.cursor = cursor;
+            state.targetReady = false;
+            state.previewShown = false;
+            state.nativeDragSuspended = true;
+            if (!state.dwellTimer) {
+                state.dwellTimer = SetTimer(
+                    nullptr, 0, 50, TaskbarFolderDwellTimerProc);
+            }
+            if (HWND pointWindow = WindowFromPoint(cursor)) {
+                PostMessage(pointWindow, WM_CANCELMODE, 0, 0);
+                if (HWND root = GetAncestor(pointWindow, GA_ROOT);
+                    root && root != pointWindow) {
+                    PostMessage(root, WM_CANCELMODE, 0, 0);
+                }
+            }
+            if (state.source->taskbar) {
+                PostMessage(state.source->taskbar, WM_CANCELMODE, 0, 0);
+            }
+            return 1;
+        }
+        return CallNextHookEx(nullptr, code, message, parameter);
+    }
+
+    if (message == WM_LBUTTONUP && state.leftDown) {
+        const auto source = state.source;
+        const auto target = state.target;
+        const bool commit = state.dragging && source && target &&
+            state.targetReady && state.nativeDragSuspended &&
+            PointInsideRectangle(cursor, target->button.rectangle) &&
+            _wcsicmp(source->button.appId.c_str(),
+                     target->button.appId.c_str()) != 0;
+        if (state.previewShown) g_taskbarFolderHideVisualRequested = true;
+        if (commit) {
+            g_taskbarFolderPendingCommit =
+                TaskbarFolderPendingCommit{*source, *target};
+        }
+        ResetTaskbarFolderMouseGesture();
+        PollTaskbarAppGroupingGesture();
+        return CallNextHookEx(nullptr, code, message, parameter);
+    }
+
+    return CallNextHookEx(nullptr, code, message, parameter);
+}
+
+void PollTaskbarAppGroupingGesture() {
+    if (g_taskbarFolderHideVisualRequested) {
+        g_taskbarFolderHideVisualRequested = false;
+        HideTaskbarFolderDragPreview();
+    }
+    if (g_taskbarFolderRestoreAnchorRequested) {
+        g_taskbarFolderRestoreAnchorRequested = false;
+        DispatchRestoreTaskbarFolderAnchorOverlays();
+    }
+    if (g_taskbarFolderPendingCommit) {
+        const auto commit = std::move(*g_taskbarFolderPendingCommit);
+        g_taskbarFolderPendingCommit.reset();
+        WriteTaskbarFolderGroupCommand(
+            commit.source.button.appId, commit.source.button.label,
+            commit.target.button.appId, commit.target.button.label);
+        Wh_Log(L"Taskbar folder physical drop: %s -> %s",
+               commit.source.button.appId.c_str(),
+               commit.target.button.appId.c_str());
+    }
+
+    auto& state = g_taskbarFolderMouseGesture;
+    if (!g_taskbarFoldersRuntimeEnabled) {
+        ResetTaskbarFolderMouseGesture();
+        return;
+    }
+    if (!state.leftDown ||
+        !state.dragging || !state.source || !state.target ||
+        state.sourceIsFolderAnchor) {
+        return;
+    }
+    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
+        ResetTaskbarFolderMouseGesture();
+        return;
+    }
+    if (!state.nativeCancelConfirmed) {
+        CancelNativeTaskbarDrag(state.source->taskbar, state.cursor);
+        state.nativeCancelConfirmed = true;
+        Wh_Log(L"Taskbar folder dwell started: %s -> %s",
+               state.source->button.appId.c_str(),
+               state.target->button.appId.c_str());
+    }
+    if (!state.targetReady &&
+        std::chrono::steady_clock::now() - state.targetEnteredAt >=
+            kTaskbarFolderGroupingDwell) {
+        state.targetReady = true;
+        Wh_Log(L"Taskbar folder dwell ready: %s -> %s",
+               state.source->button.appId.c_str(),
+               state.target->button.appId.c_str());
+    }
+    DispatchTaskbarFolderDropPreview(
+        TaskbarFolderDropPreviewRequest{
+            true,
+            state.source->button.appId,
+            state.source->button.label,
+            state.target->button.appId,
+            state.target->button.label,
+            state.target->taskbar,
+            state.target->button.rectangle,
+            state.cursor,
+            state.targetReady});
+    state.previewShown = true;
 }
 
 std::vector<taskbar_widgets::HorizontalSpan> GetTaskbarButtonObstacles(
@@ -8721,12 +12257,14 @@ std::vector<taskbar_widgets::HorizontalSpan> GetTaskbarButtonObstacles(
     const auto now = std::chrono::steady_clock::now();
     if (HWND taskbar = FindCurrentProcessTaskbarWindow()) {
         std::vector<RECT> rectangles;
+        std::vector<CachedTaskbarUiaButtons::AppButton> appButtons;
         {
             std::lock_guard lock(g_taskbarUiaCacheMutex);
             auto found = g_taskbarUiaButtonCache.find(taskbar);
             if (found != g_taskbarUiaButtonCache.end() &&
                 now - found->second.capturedAt < std::chrono::seconds(30)) {
                 rectangles = found->second.rectangles;
+                appButtons = found->second.appButtons;
             }
         }
 
@@ -8748,7 +12286,27 @@ std::vector<taskbar_widgets::HorizontalSpan> GetTaskbarButtonObstacles(
                         static_cast<double>(taskbarRect.bottom)};
                     std::vector<taskbar_widgets::HorizontalSpan> projected;
                     projected.reserve(rectangles.size());
+                    std::unordered_set<std::wstring> groupedAppIds;
+                    const auto group = ReadAppGroupSnapshot();
+                    for (const auto& item : group.items) {
+                        if (!item.appId.empty()) {
+                            groupedAppIds.insert(NormalizedAppId(item.appId));
+                        }
+                    }
+                    if (groupedAppIds.size() < 2) {
+                        groupedAppIds.clear();
+                    }
                     for (const RECT& rectangle : rectangles) {
+                        const bool grouped = std::any_of(
+                            appButtons.begin(), appButtons.end(),
+                            [&](const auto& app) {
+                                return EqualRect(&rectangle, &app.rectangle) &&
+                                       groupedAppIds.contains(
+                                           NormalizedAppId(app.appId));
+                            });
+                        if (grouped) {
+                            continue;
+                        }
                         auto span =
                             taskbar_widgets::ProjectScreenObstacleToCanvas(
                                 taskbar_widgets::ScreenRectangle{
@@ -8927,7 +12485,6 @@ void UpdateTaskbarWidgetsRoot(wux::UIElement const& root) {
     bool hasEnabledWidget = std::any_of(
         widgets.begin(), widgets.end(),
         [](const WidgetInstanceRuntime& widget) { return widget.enabled; });
-
     if (!hasEnabledWidget) {
         if (auto rootElement = root.try_as<wux::FrameworkElement>()) {
             rootElement.Tag(nullptr);
@@ -9129,6 +12686,14 @@ void RemoveInsertedModule(InsertedModule& module) {
 }
 
 void CleanupAllInsertedModules() {
+    HideAppGroupFlyout();
+    HideAppGroupHoverStrip();
+    HideDynamicWidgetPopup();
+    RestoreAllGroupedTaskbarButtons();
+    for (auto& observed : g_observedTaskbarAppButtons) {
+        DetachObservedTaskbarAppButton(observed);
+    }
+    g_observedTaskbarAppButtons.clear();
     for (auto& module : g_insertedModules) {
         RemoveInsertedModule(module);
     }
@@ -9435,10 +13000,16 @@ private:
                 auto frameworkElement =
                     inspectable.try_as<wux::FrameworkElement>();
                 if (frameworkElement) {
+                    if (element.Type &&
+                        wcscmp(element.Type, L"Taskbar.TaskListButton") == 0) {
+                        ObserveTaskbarAppButton(
+                            element.Handle, frameworkElement);
+                    }
                     ScheduleInsertNextToSystemTray(
                         element.Handle, frameworkElement, element.Type);
                 }
             } else if (mutationType == Remove) {
+                ForgetTaskbarAppButton(element.Handle);
                 CleanupInsertedModuleForAnchor(element.Handle);
             }
         } catch (winrt::hresult_error const& ex) {
@@ -9609,6 +13180,7 @@ void InitializeForCurrentThread() {
 }
 
 void UninitializeForCurrentThread() {
+    ResetTaskbarFolderMouseGesture(false);
     CleanupAllInsertedModules();
     g_initializedForThread = false;
 }
@@ -9911,6 +13483,62 @@ std::vector<HWND> GetXamlHostWindows() {
         },
         reinterpret_cast<LPARAM>(&windows));
     return windows;
+}
+
+void DispatchTaskbarFolderDropPreview(
+    const TaskbarFolderDropPreviewRequest& request) {
+    std::vector<HWND> windows;
+    if (HWND taskbarUi = GetTaskbarUiWindow()) {
+        windows.push_back(taskbarUi);
+    }
+    const auto xamlHosts = GetXamlHostWindows();
+    windows.insert(windows.end(), xamlHosts.begin(), xamlHosts.end());
+    std::vector<DWORD> visitedThreads;
+    for (HWND window : windows) {
+        const DWORD threadId = GetWindowThreadProcessId(window, nullptr);
+        if (!threadId ||
+            std::find(visitedThreads.begin(), visitedThreads.end(), threadId) !=
+                visitedThreads.end()) {
+            continue;
+        }
+        visitedThreads.push_back(threadId);
+        RunFromWindowThread(
+            window,
+            [](PVOID parameter) {
+                const auto& preview =
+                    *reinterpret_cast<const TaskbarFolderDropPreviewRequest*>(
+                        parameter);
+                if (preview.show) {
+                    ShowTaskbarFolderDropPreviewOnCurrentThread(preview);
+                } else {
+                    HideTaskbarFolderDropPreviewOnCurrentThread();
+                }
+            },
+            const_cast<TaskbarFolderDropPreviewRequest*>(&request));
+    }
+}
+
+void DispatchRestoreTaskbarFolderAnchorOverlays() {
+    std::vector<HWND> windows;
+    if (HWND taskbarUi = GetTaskbarUiWindow()) {
+        windows.push_back(taskbarUi);
+    }
+    const auto xamlHosts = GetXamlHostWindows();
+    windows.insert(windows.end(), xamlHosts.begin(), xamlHosts.end());
+    std::vector<DWORD> visitedThreads;
+    for (HWND window : windows) {
+        const DWORD threadId = GetWindowThreadProcessId(window, nullptr);
+        if (!threadId ||
+            std::find(visitedThreads.begin(), visitedThreads.end(), threadId) !=
+                visitedThreads.end()) {
+            continue;
+        }
+        visitedThreads.push_back(threadId);
+        RunFromWindowThread(
+            window,
+            [](PVOID) { RestoreTaskbarFolderAnchorOverlaysOnCurrentThread(); },
+            nullptr);
+    }
 }
 
 bool InitializeExistingTaskbarThreads() {
@@ -10241,10 +13869,16 @@ void RefreshExistingTaskbarThreads(const TaskbarWidgetRefreshRequest& request) {
                     *reinterpret_cast<const TaskbarWidgetRefreshRequest*>(parameter);
                 if (request.full) {
                     RefreshInsertedTaskbarWidgetsRoots();
+                    RefreshTaskbarFoldersFromObservedButtons();
                     return;
                 }
                 for (const auto& instanceId : request.instanceIds) {
-                    RefreshInsertedWidgetState(instanceId);
+                    if (_wcsicmp(instanceId.c_str(),
+                                 L"taskbar-folders") == 0) {
+                        RefreshTaskbarFoldersFromObservedButtons();
+                    } else {
+                        RefreshInsertedWidgetState(instanceId);
+                    }
                 }
             },
             const_cast<TaskbarWidgetRefreshRequest*>(&request));
@@ -10272,8 +13906,10 @@ TaskbarWidgetRefreshRequest ParseTaskbarWidgetChanges(
         } else if (relative.rfind(L"state\\", 0) == 0 &&
                    relative.size() > 11 &&
                    relative.ends_with(L".json")) {
+            constexpr std::wstring_view weatherPrefix = L"state\\weather-static\\instance-";
+            const size_t prefixLength = relative.starts_with(weatherPrefix) ? weatherPrefix.size() : 6;
             std::wstring instanceId =
-                relative.substr(6, relative.size() - 6 - 5);
+                relative.substr(prefixLength, relative.size() - prefixLength - 5);
             if (IsSafeWidgetInstanceId(instanceId) &&
                 std::find(request.instanceIds.begin(), request.instanceIds.end(),
                           instanceId) == request.instanceIds.end()) {
@@ -10291,8 +13927,13 @@ void CALLBACK TaskbarWidgetWindowEvent(
     HWINEVENTHOOK, DWORD, HWND window, LONG objectId, LONG, DWORD, DWORD) {
     if (objectId != OBJID_WINDOW || !window || g_uninitializing) return;
     WCHAR title[512]{};
-    if (GetWindowText(window, title, ARRAYSIZE(title)) <= 0 ||
-        std::wstring_view(title).find(L"Antigravity") == std::wstring_view::npos) {
+    if (GetWindowText(window, title, ARRAYSIZE(title)) <= 0) {
+        return;
+    }
+    const std::wstring_view titleView(title);
+    if (titleView.find(L"Antigravity") == std::wstring_view::npos &&
+        titleView.find(L"Visual Studio Code") == std::wstring_view::npos &&
+        titleView.find(L"Code - Insiders") == std::wstring_view::npos) {
         return;
     }
     if (HANDLE refreshEvent = g_refreshRequestEvent.load()) {
@@ -10318,6 +13959,47 @@ DWORD WINAPI TaskbarWidgetsRuntimeThread(LPVOID) {
         EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, nullptr,
         TaskbarWidgetWindowEvent, 0, 0,
         WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    std::unordered_map<DWORD, HHOOK> taskbarFolderMouseHooks;
+    auto ensureTaskbarFolderMouseHooks = [&]() {
+        if (!g_taskbarFoldersRuntimeEnabled) {
+            return;
+        }
+        std::vector<HWND> windows;
+        if (HWND taskbarUi = GetTaskbarUiWindow()) {
+            windows.push_back(taskbarUi);
+        }
+        for (HWND xamlHost : GetXamlHostWindows()) {
+            windows.push_back(xamlHost);
+        }
+        for (HWND window : windows) {
+            const DWORD threadId = GetWindowThreadProcessId(window, nullptr);
+            if (!threadId || taskbarFolderMouseHooks.contains(threadId)) {
+                continue;
+            }
+            HHOOK hook = SetWindowsHookEx(
+                WH_MOUSE, TaskbarFolderMouseHookProc, nullptr, threadId);
+            if (hook) {
+                taskbarFolderMouseHooks.emplace(threadId, hook);
+                Wh_Log(L"Taskbar folder mouse hook installed for UI thread %u",
+                       threadId);
+            } else {
+                Wh_Log(L"Taskbar folder mouse hook failed for UI thread %u: %u",
+                       threadId, GetLastError());
+            }
+        }
+    };
+    auto removeTaskbarFolderMouseHooks = [&]() {
+        for (const auto& [_, hook] : taskbarFolderMouseHooks) {
+            UnhookWindowsHookEx(hook);
+        }
+        taskbarFolderMouseHooks.clear();
+        taskbarFolderMouseHooks.rehash(0);
+        std::lock_guard lock(g_taskbarUiaCacheMutex);
+        for (auto& [_, cached] : g_taskbarUiaButtonCache) {
+            cached.appButtons.clear();
+            cached.appButtons.shrink_to_fit();
+        }
+    };
 
     std::vector<BYTE> notificationBuffer(64 * 1024);
     OVERLAPPED overlapped{};
@@ -10338,20 +14020,22 @@ DWORD WINAPI TaskbarWidgetsRuntimeThread(LPVOID) {
     watchPending = armWatcher();
 
     auto nextMaintenance = std::chrono::steady_clock::time_point{};
-    auto nextUiaScan = std::chrono::steady_clock::time_point{};
+    g_taskbarFoldersRuntimeEnabled = ReadTaskbarFoldersSnapshot().enabled;
     while (!g_uninitializing) {
         const auto now = std::chrono::steady_clock::now();
         if (now >= nextMaintenance) {
             InitializeExistingTaskbarThreads();
             InitializeTapOnce();
+            if (g_taskbarFoldersRuntimeEnabled) {
+                ensureTaskbarFolderMouseHooks();
+            }
+            g_taskbarUiaRefreshRequested = true;
             nextMaintenance = now + std::chrono::seconds(5);
         }
-        if (now >= nextUiaScan) {
+        if (g_taskbarUiaRefreshRequested.exchange(false)) {
             RefreshTaskbarUiaButtonCache();
-            nextUiaScan = now + std::chrono::milliseconds(500);
         }
-
-        const auto nextWake = std::min(nextMaintenance, nextUiaScan);
+        const auto nextWake = nextMaintenance;
         const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
             nextWake - std::chrono::steady_clock::now());
         const DWORD waitMilliseconds = static_cast<DWORD>(
@@ -10373,6 +14057,23 @@ DWORD WINAPI TaskbarWidgetsRuntimeThread(LPVOID) {
                 auto request = ParseTaskbarWidgetChanges(
                     notificationBuffer.data(), transferred);
                 if (request.full || !request.instanceIds.empty()) {
+                    const bool taskbarFoldersChanged =
+                        request.full || std::any_of(
+                            request.instanceIds.begin(), request.instanceIds.end(),
+                            [](const std::wstring& instanceId) {
+                                return _wcsicmp(instanceId.c_str(),
+                                                L"taskbar-folders") == 0;
+                            });
+                    if (taskbarFoldersChanged) {
+                        const bool enabled =
+                            ReadTaskbarFoldersSnapshot().enabled;
+                        g_taskbarFoldersRuntimeEnabled = enabled;
+                        if (enabled) {
+                            ensureTaskbarFolderMouseHooks();
+                        } else {
+                            removeTaskbarFolderMouseHooks();
+                        }
+                    }
                     RefreshDynamicWidgetCatalog();
                     const auto instances = ReadWidgetInstances();
                     std::vector<std::wstring> nativeInstanceIds;
@@ -10418,7 +14119,14 @@ DWORD WINAPI TaskbarWidgetsRuntimeThread(LPVOID) {
         }
     }
 
+    HideTaskbarFolderDragPreview();
+    if (g_taskbarFolderDragPreviewWindow &&
+        IsWindow(g_taskbarFolderDragPreviewWindow)) {
+        DestroyWindow(g_taskbarFolderDragPreviewWindow);
+    }
+    g_taskbarFolderDragPreviewWindow = nullptr;
     g_refreshRequestEvent = nullptr;
+    removeTaskbarFolderMouseHooks();
     if (windowEvent) UnhookWinEvent(windowEvent);
     if (watchPending && directory != INVALID_HANDLE_VALUE) {
         CancelIoEx(directory, &overlapped);

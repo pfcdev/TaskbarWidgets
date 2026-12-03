@@ -54,8 +54,10 @@ $cargoTarget = if ($env:TASKBARWIDGETS_TAURI_TARGET_DIR) {
 }
 cargo test --manifest-path (Join-Path $RepoRoot "src\settings\src-tauri\Cargo.toml") --target-dir $cargoTarget
 if ($LASTEXITCODE -ne 0) { throw "Settings tests failed." }
-node --check (Join-Path $RepoRoot "src\settings\dist\app.js")
-if ($LASTEXITCODE -ne 0) { throw "Settings JavaScript validation failed." }
+foreach ($script in @("app.js", "i18n.js")) {
+    node --check (Join-Path $RepoRoot "src\settings\dist\$script")
+    if ($LASTEXITCODE -ne 0) { throw "Settings JavaScript validation failed for $script." }
+}
 
 $settingsFiles = Get-ChildItem (Join-Path $RepoRoot "src\settings\dist") -File -Recurse |
     Where-Object Extension -in @(".html", ".css", ".js")

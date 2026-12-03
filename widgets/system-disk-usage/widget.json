@@ -1,0 +1,16 @@
+{
+  "$schema": "../widget.schema.json",
+  "schemaVersion": 1,
+  "id": "system-disk-usage",
+  "displayName": "Disk Usage",
+  "category": "System",
+  "description": "Used and free space on a local drive or a mapped network drive.",
+  "defaultSize": { "width": 112, "height": 24 },
+  "assets": [],
+  "settings": [
+    { "key": "displayMode", "type": "select", "label": "Display mode", "default": "text", "options": ["text", "bar", "pie"] },
+    { "key": "drive", "type": "text", "label": "Drive", "default": "system" },
+    { "key": "outlineColor", "type": "text", "label": "Outline color", "default": "#FFFFFFFF" },
+    { "key": "usedColor", "type": "text", "label": "Used space color", "default": "systemAccent" }
+  ]
+}

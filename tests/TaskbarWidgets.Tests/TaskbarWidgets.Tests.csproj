@@ -12,16 +12,28 @@
     <Compile Include="..\..\src\loader\NotificationAreaIcon.cs" Link="NotificationAreaIcon.cs" />
     <Compile Include="..\..\src\loader\Core\WidgetContracts.cs" Link="Core\WidgetContracts.cs" />
     <Compile Include="..\..\src\loader\Core\WidgetConfiguration.cs" Link="Core\WidgetConfiguration.cs" />
+    <Compile Include="..\..\src\loader\Core\AppGroupConfiguration.cs" Link="Core\AppGroupConfiguration.cs" />
+    <Compile Include="..\..\src\loader\Core\AppGroupLaunchResolver.cs" Link="Core\AppGroupLaunchResolver.cs" />
+    <Compile Include="..\..\src\loader\Core\AppGroupWorker.cs" Link="Core\AppGroupWorker.cs" />
+    <Compile Include="..\..\src\loader\Core\TaskbarFolderService.cs" Link="Core\TaskbarFolderService.cs" />
+    <Compile Include="..\..\src\loader\Core\TaskbarFolderContracts.cs" Link="Core\TaskbarFolderContracts.cs" />
     <Compile Include="..\..\src\loader\Core\CommunityWidgetRegistry.cs" Link="Core\CommunityWidgetRegistry.cs" />
     <Compile Include="..\..\src\loader\Core\CommunityPermissions.cs" Link="Core\CommunityPermissions.cs" />
     <Compile Include="..\..\src\loader\Core\CommunityFullTrustSupervisor.cs" Link="Core\CommunityFullTrustSupervisor.cs" />
     <Compile Include="..\..\src\loader\Core\CommunityWidgetUpdateChecker.cs" Link="Core\CommunityWidgetUpdateChecker.cs" />
     <Compile Include="..\..\src\loader\Core\ProviderActivation.cs" Link="Core\ProviderActivation.cs" />
+    <Compile Include="..\..\src\loader\Core\CodexSessionStateReader.cs" Link="Core\CodexSessionStateReader.cs" />
+    <Compile Include="..\..\src\loader\Core\CodexRateLimitAutoStartPolicy.cs" Link="Core\CodexRateLimitAutoStartPolicy.cs" />
+    <Compile Include="..\..\src\loader\Core\CodexAppServerPool.cs" Link="Core\CodexAppServerPool.cs" />
+    <Compile Include="..\..\src\loader\Core\ProcessJob.cs" Link="Core\ProcessJob.cs" />
+    <Compile Include="..\..\src\loader\Core\ProcessTreeLifetime.cs" Link="Core\ProcessTreeLifetime.cs" />
     <Compile Include="..\..\src\loader\Core\ReleaseAssetPolicy.cs" Link="Core\ReleaseAssetPolicy.cs" />
     <Compile Include="..\..\src\loader\Core\SystemMetricMath.cs" Link="Core\SystemMetricMath.cs" />
     <Compile Include="..\..\src\loader\Generated\WidgetCatalog.g.cs" Link="Generated\WidgetCatalog.g.cs" />
     <Compile Include="..\..\widgets\system-cpu\provider\SystemMetricsWorker.cs" Link="Widgets\SystemMetricsWorker.cs" />
     <Compile Include="..\..\widgets\weather-static\provider\WeatherDayLabel.cs" Link="Widgets\WeatherDayLabel.cs" />
+    <Compile Include="..\..\widgets\weather-static\provider\WeatherWorker.cs" Link="Widgets\WeatherWorker.cs" />
+    <Compile Include="..\..\widgets\system-disk-usage\provider\DiskUsageWorker.cs" Link="Widgets\DiskUsageWorker.cs" />
     <Compile Include="..\..\widgets\weather-static\provider\WeatherLocationQuery.cs" Link="Widgets\WeatherLocationQuery.cs" />
     <Compile Include="..\..\widgets\discord-voice\provider\DiscordLocalVoiceProbe.cs" Link="Widgets\DiscordLocalVoiceProbe.cs" />
     <Compile Include="..\..\widgets\discord-voice\provider\DiscordAvatarCacheResolver.cs" Link="Widgets\DiscordAvatarCacheResolver.cs" />

@@ -1,21 +1,173 @@
-MIT License
+# Taskbar Widgets License 1.0
 
-Copyright (c) 2026 PFC
+## 1. Scope
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+**PFC** means the copyright holder and publisher identified as PFC in the
+official release notice at [pfcdev/TaskbarWidgets](https://github.com/pfcdev/TaskbarWidgets).
+An official release from PFC enters the scope of this License only when PFC
+expressly designates it as subject to Taskbar Widgets License 1.0 in its release
+notice and includes this License with the release. Once designated, that
+release remains covered in downstream copies and covered modifications
+without a new designation from PFC.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+**Covered Work** means the Taskbar Widgets software and related materials
+covered by that designation, to the extent PFC can license them. It also
+includes modifications and other versions that use those materials in a way
+that requires copyright permission. Third-party materials remain available
+under their own terms, as identified in their notices. Previously published
+versions and materials remain available under the terms under which they
+were received. This License preserves independent permissions already
+granted under MIT or another license.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+PFC retains ownership of its materials and reserves all rights it does not
+expressly grant in this License or in a separate authorization.
+
+## 2. Permission to use, modify and share
+
+For the duration of the applicable copyright, PFC grants you a worldwide,
+non-exclusive and royalty-free license, subject to Sections 3 through 7,
+to exercise each of the following rights in the Covered Work:
+
+1. **Reproduction.** Copy and install the Covered Work, build it from source
+   and make copies for your own use or for permitted distribution.
+2. **Adaptation.** Study, translate, modify and build adaptations of the
+   Covered Work, including forks.
+3. **Distribution.** Share copies of the original or modified Covered Work,
+   in source code or compiled form, through channels permitted by Section 5.
+4. **Communication to the public.** Make the original or modified Covered
+   Work available online for download through channels permitted by Section 5.
+5. **Public display for documentation.** Display excerpts as needed to
+   document a permitted release, subject to Section 6.
+
+You may run the Covered Work at home, at work or within an organization.
+Publication duties in Section 3 arise when you supply a copy to another
+person or legal entity or make a copy publicly available. You may keep
+changes private while copies are kept solely for your own use or solely
+within the same legal entity.
+
+## 3. Source code and notices
+
+When you distribute the Covered Work, including through a public source
+repository, provide it under this License 1.0 and include its full text
+and all applicable copyright and third-party notices. Clearly mark
+modified versions, identify the upstream project and link to the official
+repository.
+
+For each compiled build or modified version you distribute, make its exact
+**Corresponding Source** publicly downloadable at no charge under the same
+terms. Provide it by the time you first distribute that build or version
+and keep it available while you offer it and for at least 90 days after
+your last distribution. Put a conspicuous source link next to each separate
+download. Include the source URL and its matching version, commit or
+archive identifier with each compiled copy. You remain responsible for
+source availability when someone else hosts it.
+
+**Corresponding Source** means the complete, preferred form for modifying the
+Covered Work as distributed. It includes your changes and the source files,
+build and installation scripts, configuration, dependency references and
+project assets needed to build, install, run and modify that version. You may
+identify generally available unmodified tools and system libraries instead
+of bundling their source. You may omit credentials, private signing keys
+and personal data. Where these were used in your release process, document
+how recipients can build and run the software using their own credentials
+or keys, or without them.
+
+Each recipient receives the permissions in this License directly from the
+relevant rightsholders. As a condition of distribution, you must make your
+covered changes available to recipients on these same terms. You may not
+add legal or technical conditions that prevent recipients from exercising
+those permissions. An independent program or widget that merely communicates
+through a documented interface and contains no Covered Work keeps its own
+license. The same applies to an independent work distributed alongside the
+Covered Work in a collection.
+
+## 4. Free downloads and permitted revenue
+
+Every distribution of the Covered Work must be free of charge. You may not
+sell access to the Covered Work, impose an acquisition or download fee,
+require a paid subscription, membership or donation, or make it available
+only in exchange for the purchase of another product or service. A free
+download must provide a working application whose core functions can be
+used without payment, including continued use of its taskbar and widget
+functions without having to convert a trial into a paid copy.
+
+You may earn revenue from advertising, sponsorship, voluntary donations and
+optional services. You may charge for independently supplied add-ons or
+services as long as payment is optional for downloading and using the
+Covered Work and those offerings comply with this License where it applies.
+These permissions also apply to a developer who hosts the download on an
+ad-supported or sponsored site. Revenue arrangements do not change the
+source, attribution or distribution channel conditions.
+
+## 5. Application stores and distribution channels
+
+PFC reserves application store distribution of the Covered Work. You may
+not submit, list, publish, host, distribute, or authorize someone else to do
+so through an **Application Store** without PFC's prior express written
+permission. This condition applies to free and paid listings, including
+modified and renamed versions. It also applies when a store listing makes
+the Covered Work available in a bundle or through an installer, launcher
+or wrapper. It applies whether the store hosts the package or directs
+installation to a download hosted elsewhere.
+
+An **Application Store** is an operator-managed catalog whose principal
+purpose is to let users acquire or install applications through product
+listings, whether public or private. General-purpose source hosting and a
+project's own release page or website are permitted channels. An ordinary
+link, search result or package-manager entry that points to a permitted
+release is also allowed if it neither republishes the package nor creates
+a product listing in an Application Store.
+
+Only PFC may waive the store or payment conditions for the Covered Work
+originally licensed by PFC. The authorization must be in a separate written
+document signed by PFC in a form recognized by applicable law. It must
+identify the authorized publisher, the work or versions, the distribution
+channel and each right granted. The terms of this License continue to apply
+except to the extent expressly set out in that document. The publisher
+must obtain any additional permissions needed for third-party material or
+downstream contributions. Requests may be directed to PFC through the
+official repository.
+
+## 6. Attribution, branding and promotional media
+
+You may refer to Taskbar Widgets by name to attribute the original project,
+identify compatibility or describe a fork accurately. You may not present
+an independent release as official or imply PFC's endorsement. Except for
+truthful attribution and uses authorized by law, this License grants no
+right to use PFC's marks, official logo or other official branding as the
+identity of your release or listing.
+
+To the extent controlled by PFC, the official logo in `assets/branding/`
+and PFC's screenshots, promotional images and videos in `assets/readme/`,
+`assets/social/` and `docs/images/` are reserved for official promotion.
+The permissions above allow preserving those files in source repositories
+and using them as necessary to build, test or document the software.
+Reusing them to market or list a third-party release requires separate
+written permission from PFC. This reservation is subject to the existing
+permissions described in Section 1.
+
+## 7. Duration and enforcement
+
+Your permission under this License ends upon a material breach. If the
+breach concerns only a missing required notice or source availability, your
+permission is restored for future acts if you fully correct your first such
+breach within 30 days after receiving written notice from PFC and take
+reasonable steps to provide the missing material to affected recipients.
+Restoration does not authorize earlier distribution. An unauthorized store
+listing, a prohibited payment requirement or misleading use of official
+branding requires express written reinstatement. Termination does not affect
+the permissions of downstream recipients who independently comply.
+
+Nothing in this License restricts rights that applicable law makes available
+without the rightsholder's permission. If a provision cannot be enforced,
+the remaining provisions continue to apply to the extent permitted by law.
+
+## 8. Warranty and liability
+
+To the extent permitted by applicable law, the Covered Work is provided
+as is, without express or implied warranties, including warranties of
+merchantability, fitness for a particular purpose and non-infringement.
+To the extent permitted by applicable law, licensors and contributors are
+not liable for damages arising from use of or inability to use the Covered
+Work. Mandatory consumer protections and liabilities that cannot lawfully
+be excluded continue to apply.

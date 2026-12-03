@@ -1,0 +1,21 @@
+Options -Indexes
+RewriteEngine On
+
+# Tum nokta dosyalarina, kaynak dosyalara ve yerel veritabanina web erisimini engelle.
+RewriteRule ^\. - [F,L]
+RewriteRule ^\.private(?:/|$) - [F,L]
+
+RewriteRule ^index\.json$ index.php [END]
+
+# Uygulamanin bekledigi sabit URL'yi PHP kayit uc noktasina yonlendir.
+RewriteRule ^([A-Za-z0-9][A-Za-z0-9._-]{0,63})/info\.json$ info.php?widget_id=$1 [L,QSA]
+
+# Paket URL'sini degistirmeden gercek indirmeleri kaydet.
+RewriteRule ^([A-Za-z0-9][A-Za-z0-9._-]*)/([A-Za-z0-9][A-Za-z0-9._-]*[.]twidget)$ download.php?widget_id=$1&file=$2 [END,NC]
+
+# Eski tekil paketleri ve diğer statik kopyaları web katmanından sunma.
+RewriteRule \.twidget(?:/|$) - [F,END,NC]
+
+<FilesMatch "^\.(?:ht|user)">
+    Require all denied
+</FilesMatch>

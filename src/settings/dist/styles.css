@@ -2675,6 +2675,47 @@ select:focus-visible,
   }
 }
 
+.weather-library {
+  margin-top: 12px;
+}
+
+.weather-library-tools {
+  padding: 4px 10px 8px;
+}
+
+.weather-library-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.weather-library-header h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.weather-library-tools > form {
+  max-width: 420px;
+  margin-top: 10px;
+}
+
+.weather-city-label {
+  display: block;
+}
+
+.weather-city-label > .text-input,
+.weather-city-actions {
+  margin-top: 9px;
+}
+
+.weather-city-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -2685,3 +2726,34 @@ select:focus-visible,
     transition-duration: .01ms !important;
   }
 }
+.library-version-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 14px;
+  padding: 15px 16px;
+}
+.library-version-notice p { margin: 4px 0 0; color: var(--muted); }
+.remote-widget-card [data-download-remote]:disabled { opacity: .57; cursor: default; }
+.reporting-dialog {
+  width: min(520px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  border: 1px solid #555;
+  border-radius: 10px;
+  background: #252525;
+  color: #f5f5f5;
+  padding: 0;
+}
+.reporting-dialog::backdrop { background: rgb(0 0 0 / 65%); }
+.reporting-form { display: grid; gap: 14px; padding: 22px; }
+.reporting-form h2 { font-size: 20px; margin: 0; }
+.reporting-form p { margin: 0; line-height: 1.5; }
+.reporting-choice { display: flex; align-items: center; gap: 8px; }
+.reporting-choice input { width: 17px; height: 17px; margin: 0; }
+.reporting-details summary { cursor: pointer; width: fit-content; font-weight: 600; }
+.reporting-details ul { margin: 10px 0 0; padding-left: 19px; line-height: 1.45; }
+.reporting-details li + li { margin-top: 7px; }
+.reporting-error { color: #ffabaf; }
+.reporting-form footer { display: flex; justify-content: flex-end; }

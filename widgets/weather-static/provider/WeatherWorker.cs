@@ -1,5 +1,4 @@
 using System.Net.Http.Json;
-using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -10,8 +9,9 @@ namespace TaskbarWidgets.Loader;
 internal static class WeatherWorker
 {
     private const string DefaultCity = "Istanbul";
+    private const string WidgetId = "weather-static";
     private static readonly TimeSpan RefreshInterval = TimeSpan.FromMinutes(15);
-    private static readonly TimeSpan SettingsPollInterval = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan SettingsPollInterval = TimeSpan.FromSeconds(3);
     private static readonly string AppDirectory = AppPaths.AppDirectory;
     private static readonly string LogsDirectory = Path.Combine(AppDirectory, "Logs");
     private static readonly string LogPath = Path.Combine(LogsDirectory, "loader.log");
@@ -27,94 +27,85 @@ internal static class WeatherWorker
         Directory.CreateDirectory(AppDirectory);
         Directory.CreateDirectory(LogsDirectory);
 
-        string? lastCity = null;
-        var nextRefreshAt = DateTimeOffset.MinValue;
+        var cache = new Dictionary<string, WeatherResult>(StringComparer.OrdinalIgnoreCase);
+        var published = new Dictionary<string, WeatherResult>(StringComparer.OrdinalIgnoreCase);
 
         while (!cancellationToken.IsCancellationRequested)
         {
-            if (!ProviderActivation.IsEnabled("weather-static"))
-            {
-                await Task.Delay(TimeSpan.FromSeconds(15), cancellationToken);
-                continue;
-            }
-            var city = ReadConfiguredCity();
+            var instances = ReadConfiguredCities(WidgetSettingsPath);
+            var cities = instances.Select(instance => instance.City).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var now = DateTimeOffset.UtcNow;
-            var cityChanged = !string.Equals(city, lastCity, StringComparison.OrdinalIgnoreCase);
+            foreach (var city in cache.Keys.Where(city => !cities.Contains(city)).ToArray()) cache.Remove(city);
+            foreach (var id in published.Keys.Where(id => instances.All(instance =>
+                         !string.Equals(instance.Id, id, StringComparison.OrdinalIgnoreCase))).ToArray()) published.Remove(id);
 
-            try
+            // A city only needs one forecast even when several instances display it.
+            var refreshes = cities
+                .Where(city => !cache.TryGetValue(city, out var result) || result.RefreshAt <= now)
+                .Select(async city => (City: city, Result: await RefreshAsync(city, cancellationToken)));
+            foreach (var (city, result) in await Task.WhenAll(refreshes)) cache[city] = result;
+
+            foreach (var instance in instances)
             {
-                if (cityChanged || now >= nextRefreshAt)
+                var result = cache[instance.City];
+                if (published.TryGetValue(instance.Id, out var previous) && ReferenceEquals(previous, result))
                 {
-                    var snapshot = await GetWeatherByCityAsync(city, cancellationToken);
-                    WriteStatus(snapshot);
-                    lastCity = city;
-                    nextRefreshAt = now + RefreshInterval;
+                    continue;
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                Log($"Weather update failed for {city}: {ex.Message}");
-                StateStore.Write("weather-static", new { loaded = false }, "error", ex.Message);
-                lastCity = city;
-                nextRefreshAt = now + TimeSpan.FromMinutes(2);
+                StateStore.Write(WidgetId, result.Snapshot, result.Error is null ? "ok" : "error",
+                    result.Error, instance.Id);
+                published[instance.Id] = result;
             }
 
             await Task.Delay(SettingsPollInterval, cancellationToken);
         }
     }
 
-    private static string ReadConfiguredCity()
+    private static async Task<WeatherResult> RefreshAsync(string city, CancellationToken cancellationToken)
     {
         try
         {
-            if (!File.Exists(WidgetSettingsPath))
-            {
-                return DefaultCity;
-            }
-
-            using var document = JsonDocument.Parse(File.ReadAllText(WidgetSettingsPath, Encoding.UTF8));
-            if (TryGetWidgetSettings(document.RootElement, "weather-static", out var widgetSettings) &&
-                widgetSettings.TryGetProperty("city", out var cityElement) &&
-                cityElement.ValueKind == JsonValueKind.String)
-            {
-                var city = cityElement.GetString()?.Trim();
-                if (!string.IsNullOrWhiteSpace(city))
-                {
-                    return city;
-                }
-            }
+            var snapshot = await GetWeatherByCityAsync(city, cancellationToken);
+            return new WeatherResult(snapshot, DateTimeOffset.UtcNow + RefreshInterval, null);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            Log($"Weather settings read failed: {ex.Message}");
+            Log($"Weather update failed for {city}: {ex.Message}");
+            return new WeatherResult(new WeatherSnapshot { RequestedCity = city },
+                DateTimeOffset.UtcNow.AddMinutes(2), ex.Message);
         }
-
-        return DefaultCity;
     }
 
-    private static bool TryGetWidgetSettings(JsonElement root, string id, out JsonElement settings)
+    internal static IReadOnlyList<(string Id, string City)> ReadConfiguredCities(string path)
     {
-        settings = default;
-        if (!root.TryGetProperty("widgets", out var widgets) || widgets.ValueKind != JsonValueKind.Array)
+        try
         {
-            return false;
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var config = JsonSerializer.Deserialize<WidgetConfiguration>(file, WidgetConfiguration.JsonOptions());
+            config?.Normalize();
+            return config?.Widgets
+                .Where(widget => widget.Enabled && string.Equals(widget.WidgetId, WidgetId, StringComparison.OrdinalIgnoreCase))
+                .Where(widget => WidgetConfiguration.IsSafeInstanceId(widget.InstanceId))
+                .Select(widget => (widget.InstanceId, ReadCity(widget)))
+                .ToArray() ?? [];
         }
-
-        foreach (var widget in widgets.EnumerateArray())
+        catch (IOException)
         {
-            if (widget.TryGetProperty("id", out var widgetId) && widgetId.GetString() == id &&
-                widget.TryGetProperty("settings", out settings))
-            {
-                return true;
-            }
+            return [];
         }
-
-        return false;
+        catch (JsonException)
+        {
+            return [];
+        }
     }
+
+    private static string ReadCity(WidgetInstanceConfiguration widget) =>
+        widget.Settings["city"] is System.Text.Json.Nodes.JsonValue value &&
+        value.TryGetValue<string>(out var city) && !string.IsNullOrWhiteSpace(city)
+            ? city.Trim()
+            : DefaultCity;
+
+    private sealed record WeatherResult(WeatherSnapshot Snapshot, DateTimeOffset RefreshAt, string? Error);
 
     private static async Task<WeatherSnapshot> GetWeatherByCityAsync(
         string city,
@@ -135,7 +126,7 @@ internal static class WeatherWorker
             $"&longitude={location.Longitude.ToString(System.Globalization.CultureInfo.InvariantCulture)}" +
             "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m" +
             "&daily=weather_code,temperature_2m_max,temperature_2m_min" +
-            "&forecast_days=7&timezone=auto";
+            "&forecast_days=7&timezone=auto&temperature_unit=celsius";
 
         var weather = await Http.GetFromJsonAsync<OpenMeteoResponse>(
             weatherUrl,
@@ -149,8 +140,9 @@ internal static class WeatherWorker
         return new WeatherSnapshot
         {
             Loaded = true,
+            RequestedCity = city,
             UpdatedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
-            Location = $"{location.Name}, {location.Admin1 ?? location.Country}",
+            Location = FormatLocation(location.Name, location.Admin1 ?? location.Country),
             Latitude = location.Latitude,
             Longitude = location.Longitude,
             Temperature = current.Temperature,
@@ -161,6 +153,11 @@ internal static class WeatherWorker
             Days = BuildDays(weather.Daily)
         };
     }
+
+    internal static string FormatLocation(string city, string? region) =>
+        string.IsNullOrWhiteSpace(region) || string.Equals(city, region, StringComparison.OrdinalIgnoreCase)
+            ? city
+            : $"{city}, {region}";
 
     private static List<WeatherDay> BuildDays(DailyWeather? daily)
     {
@@ -199,11 +196,6 @@ internal static class WeatherWorker
         }
 
         return days;
-    }
-
-    private static void WriteStatus(WeatherSnapshot snapshot)
-    {
-        StateStore.Write("weather-static", snapshot);
     }
 
     private static JsonSerializerOptions JsonOptions() => new()
@@ -297,6 +289,7 @@ internal static class WeatherWorker
     private sealed class WeatherSnapshot
     {
         public bool Loaded { get; set; }
+        public string RequestedCity { get; set; } = "";
         public long UpdatedAtUnix { get; set; }
         public string Location { get; set; } = "";
         public double Latitude { get; set; }

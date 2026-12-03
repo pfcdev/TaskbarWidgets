@@ -9,6 +9,7 @@
   "assets": ["assets/weather"],
   "settings": [
     { "key": "city", "type": "text", "label": "City", "default": "Istanbul" },
-    { "key": "temperatureUnit", "type": "select", "label": "Temperature unit", "default": "C", "options": ["C", "F"] }
+    { "key": "temperatureUnit", "type": "select", "label": "Temperature unit", "default": "C", "options": ["C", "F"] },
+    { "key": "clockDisplay", "type": "select", "label": "Time and date", "default": "24h", "options": ["24h", "12h", "hidden"] }
   ]
 }

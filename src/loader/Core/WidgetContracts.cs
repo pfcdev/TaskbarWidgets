@@ -33,9 +33,13 @@ public static class WidgetCommandValidator
     private static readonly HashSet<string> AllowedActions = new(StringComparer.OrdinalIgnoreCase)
     {
         "addAccount", "loginActiveAccount", "deleteActiveAccount", "deleteAccount",
-        "switchAccount", "restartIde", "openSettings", "openTaskManager", "mediaToggle",
+        "switchAccount", "restartIde", "toggleAutoStartRateLimitWindow",
+        "openSettings", "openTaskManager", "mediaToggle",
         "mediaPrevious", "mediaNext",
-        "moveWidget", "disableWidget", "communityInvoke", "quit"
+        "moveWidget", "disableWidget", "communityInvoke", "launchAppGroupItem",
+        "addTaskbarAppGroupItem", "removeTaskbarAppGroupItem",
+        "taskbarFolderGroup", "taskbarFolderRemove", "taskbarFolderLaunch",
+        "taskbarFoldersSetEnabled", "taskbarFoldersClear", "settingsTelemetryError", "quit"
     };
 
     public static bool IsValid(WidgetCommand command, long nowUnix)
@@ -44,7 +48,58 @@ public static class WidgetCommandValidator
                !string.IsNullOrWhiteSpace(command.CommandId) &&
                AllowedActions.Contains(command.Action) &&
                command.CreatedAtUnix > 0 &&
-               Math.Abs(nowUnix - command.CreatedAtUnix) <= 300;
+               Math.Abs(nowUnix - command.CreatedAtUnix) <= 300 &&
+               HasValidAppGroupArguments(command) &&
+               HasValidTaskbarFolderArguments(command);
+    }
+
+    private static bool HasValidAppGroupArguments(WidgetCommand command)
+    {
+        if (string.Equals(command.Action, AppGroupConfiguration.LaunchAction,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return AppGroupConfiguration.TryReadLaunchItemId(command.Arguments, out _);
+        }
+        if (string.Equals(command.Action, AppGroupConfiguration.AddTaskbarItemAction,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return AppGroupConfiguration.TryReadAddTaskbarItem(command.Arguments, out _);
+        }
+        if (string.Equals(command.Action, AppGroupConfiguration.RemoveTaskbarItemAction,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return AppGroupConfiguration.TryReadRemoveItemId(command.Arguments, out _);
+        }
+        return true;
+    }
+
+    private static bool HasValidTaskbarFolderArguments(WidgetCommand command)
+    {
+        if (string.Equals(command.Action, TaskbarFolderCommandContract.GroupAction,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return TaskbarFolderCommandContract.TryReadGroupArgument(command.Arguments, out _);
+        }
+        if (string.Equals(command.Action, TaskbarFolderCommandContract.RemoveAction,
+                StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(command.Action, TaskbarFolderCommandContract.LaunchAction,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return TaskbarFolderCommandContract.TryReadMemberArgument(
+                command.Arguments, out _, out _);
+        }
+        if (string.Equals(command.Action, TaskbarFolderCommandContract.SetEnabledAction,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return TaskbarFolderCommandContract.TryReadEnabled(command.Arguments, out _);
+        }
+        if (string.Equals(command.Action, TaskbarFolderCommandContract.ClearAction,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return command.Arguments is null ||
+                   command.Arguments.Value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined;
+        }
+        return true;
     }
 }
 
@@ -58,7 +113,7 @@ public sealed class WidgetStateStore
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
-    public void Write<T>(string widgetId, T data, string status = "ok", string? error = null)
+    public void Write<T>(string widgetId, T data, string status = "ok", string? error = null, string? instanceId = null)
     {
         Directory.CreateDirectory(AppPaths.StateDirectory);
         var snapshot = new WidgetSnapshot<T>(
@@ -69,7 +124,7 @@ public sealed class WidgetStateStore
             status,
             data,
             error);
-        AtomicJson.Write(PathFor(widgetId), snapshot, _jsonOptions);
+        AtomicJson.Write(PathFor(widgetId, instanceId), snapshot, _jsonOptions);
     }
 
     public T? ReadData<T>(string widgetId)
@@ -89,10 +144,22 @@ public sealed class WidgetStateStore
         return JsonSerializer.Deserialize<T>(data.GetRawText(), _jsonOptions);
     }
 
-    public static string PathFor(string widgetId) =>
-        IsSafeWidgetId(widgetId)
-            ? Path.Combine(AppPaths.StateDirectory, $"{widgetId}.json")
-            : throw new ArgumentException("Invalid widget id.", nameof(widgetId));
+    public static string PathFor(string widgetId, string? instanceId = null)
+    {
+        if (!IsSafeWidgetId(widgetId))
+        {
+            throw new ArgumentException("Invalid widget id.", nameof(widgetId));
+        }
+        if (instanceId is null || string.Equals(widgetId, instanceId, StringComparison.OrdinalIgnoreCase))
+        {
+            return Path.Combine(AppPaths.StateDirectory, $"{widgetId}.json");
+        }
+        if (!WidgetConfiguration.IsSafeInstanceId(instanceId))
+        {
+            throw new ArgumentException("Invalid widget instance id.", nameof(instanceId));
+        }
+        return Path.Combine(AppPaths.StateDirectory, widgetId, $"instance-{instanceId}.json");
+    }
 
     private static bool IsSafeWidgetId(string id) =>
         id.Length is >= 3 and <= 64 &&

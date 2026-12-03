@@ -5,13 +5,14 @@
 
 namespace taskbar_widgets::generated {
 struct WidgetDefinition { std::wstring_view id; std::wstring_view displayName; double width; double height; };
-inline constexpr std::array<WidgetDefinition, 10> kWidgets{{
+inline constexpr std::array<WidgetDefinition, 11> kWidgets{{
     {L"codex-status", L"Codex Status", 220.0, 48.0},
     {L"discord-voice", L"Discord Voice", 220.0, 48.0},
     {L"media-player", L"Media Player", 292.0, 48.0},
     {L"parking-lot", L"Parking Lot", 64.0, 32.0},
     {L"steam-download", L"Steam Downloads", 240.0, 48.0},
     {L"system-cpu", L"CPU", 32.0, 24.0},
+    {L"system-disk-usage", L"Disk Usage", 112.0, 24.0},
     {L"system-memory", L"Memory", 32.0, 24.0},
     {L"system-network", L"Network", 93.0, 24.0},
     {L"system-storage", L"Storage", 93.0, 24.0},

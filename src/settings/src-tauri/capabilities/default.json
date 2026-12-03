@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Default permissions for the TaskbarWidgets settings window",
   "windows": ["main"],
-  "permissions": ["core:default", "dialog:default", "shell:default"]
+  "permissions": ["core:default", "core:window:allow-set-title", "dialog:default", "shell:default"]
 }
